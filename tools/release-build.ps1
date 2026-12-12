@@ -155,7 +155,7 @@ function Test-Package([string] $Package, [string] $Version) {
         Stop-Build ("the package is not complete, relocatable or portable:`n  " + ($first -join "`n  "))
     }
 
-    Write-Output ("Checked {0} PE files: x64, imports resolve to bin/ or Windows, none absolute." -f $checked)
+    Write-Output ("Checked {0} PE files: x64, imports resolve to bin/ or Windows (optional nvcuda.dll from the NVIDIA driver), none absolute." -f $checked)
     Write-Output ("Cycles kernels: {0} files in lib/5.3/scripts/addons_core/cycles/lib." -f $kernelCount)
 
     # The packed binaries, with only the system directories on PATH: the loader must find baku.dll
@@ -163,9 +163,9 @@ function Test-Package([string] $Package, [string] $Version) {
     $savedPath = $env:PATH
     try {
         $env:PATH = [IO.Path]::Combine($env:SystemRoot, 'System32')
-        $reported = (& ([IO.Path]::Combine($bin, 'ba.exe')) --version 2>$null | Out-String).Trim()
+        $reported = (& ([IO.Path]::Combine($bin, 'ba.exe')) --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba --version exited $LASTEXITCODE" }
-        $daemon = (& ([IO.Path]::Combine($bin, 'ba-daemon.exe')) --help 2>$null | Out-String).Trim()
+        $daemon = (& ([IO.Path]::Combine($bin, 'ba-daemon.exe')) --help | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-daemon --help exited $LASTEXITCODE" }
     } finally {
         $env:PATH = $savedPath
