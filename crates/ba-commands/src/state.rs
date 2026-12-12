@@ -463,10 +463,6 @@ fn unique_path(dir: &Path, base: &str) -> Result<(PathBuf, String), String> {
 /// Whether `name` is one plain file name: no directory part, and on Windows no drive, no NTFS
 /// stream ('name:stream') and no device name (`NUL`, `COM1`), which open something else.
 pub(crate) fn plain_file_name(name: &str) -> bool {
-    let path = Path::new(name);
-    if path.file_name() != Some(path.as_os_str()) {
-        return false;
-    }
     #[cfg(windows)]
     {
         if name.contains(':') || name.ends_with([' ', '.']) {
@@ -485,7 +481,8 @@ pub(crate) fn plain_file_name(name: &str) -> bool {
             return false;
         }
     }
-    true
+    let path = Path::new(name);
+    path.file_name() == Some(path.as_os_str())
 }
 
 fn resolve_blob(dir: &Path, file: &str) -> Result<PathBuf, String> {

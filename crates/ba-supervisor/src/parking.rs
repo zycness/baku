@@ -667,7 +667,7 @@ fn is_owner_private(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.mode() & 0o077 == 0
+        meta.permissions().mode() & 0o077 == 0
     }
     #[cfg(not(unix))]
     {
