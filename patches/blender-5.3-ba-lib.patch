@@ -533,6 +533,46 @@ index f86f1264..5e0ea75e 100644
    void draw();
    void wait();
  
+diff --git a/intern/ghost/intern/GHOST_Context.cc b/intern/ghost/intern/GHOST_Context.cc
+index 9913f0b3..298cc0bf 100644
+--- a/intern/ghost/intern/GHOST_Context.cc
++++ b/intern/ghost/intern/GHOST_Context.cc
+@@ -13,7 +13,9 @@
+ #ifdef _WIN32
+ #  include <windows.h>
+ 
+-#  include <epoxy/wgl.h>
++#  ifdef WITH_OPENGL_BACKEND
++#    include <epoxy/wgl.h>
++#  endif
+ #  include <tchar.h>
+ #
+ #  ifndef ERROR_PROFILE_DOES_NOT_MATCH_DEVICE
+@@ -59,6 +61,7 @@ bool win32_chk(bool result, const char *file, int line, const char *text)
+      * i.e: 0xC0072095 instead of 0x2095 for ERROR_INVALID_VERSION_ARB
+      * So strip down the error to the valid error code range. */
+     switch (error & 0x0000FFFF) {
++#  ifdef WITH_OPENGL_BACKEND
+       case ERROR_INVALID_VERSION_ARB:
+         msg =
+             "The specified OpenGL version and feature set are either invalid or not supported.\n";
+@@ -80,7 +83,7 @@ bool win32_chk(bool result, const char *file, int line, const char *text)
+              "different drivers or possibly on different graphics adapters.\n");
+         break;
+ 
+-#  ifdef WITH_GLEW_ES
++#    ifdef WITH_GLEW_ES
+       case ERROR_INCOMPATIBLE_AFFINITY_MASKS_NV:
+         msg = "The device context(s) and rendering context have non-matching affinity masks.\n";
+         break;
+@@ -88,6 +91,7 @@ bool win32_chk(bool result, const char *file, int line, const char *text)
+       case ERROR_MISSING_AFFINITY_MASK_NV:
+         msg = "The rendering context does not have an affinity mask set.\n";
+         break;
++#    endif
+ #  endif
+ 
+       case ERROR_PROFILE_DOES_NOT_MATCH_DEVICE:
 diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST_ContextMTL.mm
 index 3a30c90a..9de5e8af 100644
 --- a/intern/ghost/intern/GHOST_ContextMTL.mm
