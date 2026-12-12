@@ -39,6 +39,7 @@ dependencies = [
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
+ "ba-test-support",
  "libc",
  "serde",
  "serde_json",
@@ -149,6 +150,10 @@ dependencies = [
 [[package]]
 name = "ba-test-support"
 version = "0.4.30"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
 
 [[package]]
 name = "base64"

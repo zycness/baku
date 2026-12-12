@@ -316,8 +316,7 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // One session per test: the shell tests run in parallel and must not share a scene.
     let tag = format!("{label}-{}", std::process::id());
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let runtime = std::path::Path::new("/tmp").join(format!("ba-code-mode-example-{tag}"));
+    let runtime = ba_protocol::transport::test_root().join(format!("ba-code-mode-example-{tag}"));
     let _ = std::fs::remove_dir_all(&runtime);
     std::fs::create_dir_all(&runtime).unwrap();
     let session = format!("code-mode-example-{tag}");

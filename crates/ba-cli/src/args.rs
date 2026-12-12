@@ -1,7 +1,7 @@
 //! Global flag parsing and command dispatch table.
 //!
 //! Global flags (`--session`, `--socket`, `--token`, `--runtime-dir`,
-//! `--pretty`/`-p`, `--no-start`) may appear **anywhere** on the
+//! `--pretty`/`-p`, `--no-start`, `--request-key`) may appear **anywhere** on the
 //! command line before `--`, for example:
 //!   * `ba --session hero session.ping`
 //!   * `ba session.ping --session hero`
@@ -31,6 +31,8 @@ pub struct Globals {
     pub socket: Option<PathBuf>,
     pub token: Option<String>,
     pub runtime_dir: Option<PathBuf>,
+    /// One stable key for a retried session.open/session.reset (`--request-key`).
+    pub request_key: Option<String>,
     pub pretty: bool,
     pub no_start: bool,
 }
@@ -71,6 +73,8 @@ pub enum Invocation {
     Commands(Vec<String>),
     Search(Vec<String>),
     Daemon(Vec<String>),
+    /// "ba session.list": the logical view (live and pending) of this runtime root.
+    SessionList(Vec<String>),
     Mcp(McpArgs),
     Run {
         cmd: String,
@@ -109,7 +113,7 @@ pub struct Parsed {
     pub invocation: Invocation,
 }
 
-const VALUE_GLOBALS: &[&str] = &["session", "socket", "token", "runtime-dir"];
+const VALUE_GLOBALS: &[&str] = &["session", "socket", "token", "runtime-dir", "request-key"];
 const BOOL_GLOBALS: &[&str] = &["pretty", "no-start"];
 
 fn is_global_name(name: &str) -> bool {
@@ -178,7 +182,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 i += 1;
                 continue;
             }
-            "--session" | "--socket" | "--token" | "--runtime-dir" => {
+            "--session" | "--socket" | "--token" | "--runtime-dir" | "--request-key" => {
                 let value = argv.get(i + 1).ok_or_else(|| {
                     CliError::parse(format!("{arg} expects a value"))
                         .with_hint("Example: ba --session hero session.ping")
@@ -248,6 +252,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "guide" => Invocation::Guide,
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
+        "session.list" => Invocation::SessionList(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
@@ -313,13 +318,15 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
 
 /// Usage of the CLI's own subcommands for --help. Registry commands (including
 /// "ba job list --help") print their describe text instead, so they return None.
-fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
+pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "mcp" => concat!(
             "Usage: ba mcp [--session NAME] [--no-output-schema]\n\n",
             "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
-            "plus ba_describe and ba_session_use, which switches the session this server drives).\n",
+            "plus ba_describe). Stateless MCP: session_open/session_reset without a session\n",
+            "returns a new id. Pass session on subsequent calls; session_list lists ids.\n",
+            "Legacy MCP: --session selects the initial session, ba_session_use switches it.\n",
             "The session's daemon starts on first use, with the GPU when the machine has one\n",
             "(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
             "--no-output-schema halves tools/list for direct-MCP clients.\n"
@@ -328,6 +335,12 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
             "Manage session daemons: start, stop, restart or report one session (NAME or\n",
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
+        ),
+        "session.list" => concat!(
+            "Usage: ba session.list [--pretty]\n\n",
+            "List the running, starting, pending and parked session ids of this runtime root as JSON\n",
+            "(always; --json is accepted for symmetry), without starting Blender or pinging a\n",
+            "session. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
         ),
         "script" => concat!(
             "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
@@ -501,6 +514,12 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
             check_conflict("token", globals.token.as_deref(), &value)?;
             globals.token = Some(value);
         }
+        "request-key" => {
+            let clean = non_empty(name, value)?;
+            check_conflict("request-key", globals.request_key.as_deref(), &clean)?;
+            validate_request_key(&clean)?;
+            globals.request_key = Some(clean);
+        }
         "runtime-dir" => {
             let clean = non_empty(name, value)?;
             let existing = globals
@@ -537,6 +556,7 @@ fn non_empty(flag: &str, value: String) -> Result<String, CliError> {
         let example = match flag {
             "session" => "--session hero",
             "socket" => "--socket /path/to/daemon.sock",
+            "request-key" => "--request-key open-shot04-1",
             _ => "--runtime-dir /path/to/runtime",
         };
         Err(
@@ -547,6 +567,21 @@ fn non_empty(flag: &str, value: String) -> Result<String, CliError> {
     } else {
         Ok(value)
     }
+}
+
+/// Operation keys are 1..MAX_KEY_BYTES printable ASCII characters, the receipt store's rule,
+/// so a bad one fails before any receipt or daemon work.
+fn validate_request_key(key: &str) -> Result<(), CliError> {
+    let max = ba_supervisor::receipt::MAX_KEY_BYTES;
+    if key.len() <= max && key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Ok(());
+    }
+    Err(CliError::validation(format!(
+        "--request-key must be 1-{max} printable ASCII characters"
+    ))
+    .with_hint(
+        "Use one stable key per logical open/reset attempt, e.g. --request-key open-shot04-1.",
+    ))
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -702,6 +737,37 @@ mod tests {
         let err = parse(&["job".to_string()]).expect_err("missing subcommand");
         assert_eq!(err.code, "PARSE_ERROR");
         assert_eq!(err.exit, 2);
+    }
+
+    #[test]
+    fn parses_request_key_and_session_list() {
+        let list = parsed_for(&["session.list", "--json"]);
+        assert!(
+            matches!(list.invocation, Invocation::SessionList(ref args) if args == &["--json"])
+        );
+        let keyed = parsed_for(&["--request-key", "open-1", "session.reset", "--width", "320"]);
+        assert_eq!(keyed.globals.request_key.as_deref(), Some("open-1"));
+        assert!(
+            matches!(keyed.invocation, Invocation::Run { ref cmd, .. } if cmd == "session.reset")
+        );
+        let err = err_for(&["--request-key", "a", "session.reset", "--request-key", "b"]);
+        assert!(
+            err.message.contains("conflicting --request-key"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            err_for(&["--request-key", "", "session.reset"]).code,
+            "PARSE_ERROR"
+        );
+        assert_eq!(
+            err_for(&["--request-key", "caf\u{e9}", "session.reset"]).code,
+            "VALIDATION_ERROR"
+        );
+        assert!(matches!(
+            parsed_for(&["session.list", "--help"]).invocation,
+            Invocation::SubHelp(_)
+        ));
     }
 
     #[test]

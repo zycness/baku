@@ -1067,9 +1067,7 @@ mod tests {
     #[test]
     fn a_synchronous_wait_lasts_until_a_slot_frees() {
         let (s, _dir) = test_settings("no-deadline", 1);
-        let other = gpu_slot::try_acquire_as(&s.prefix, 1, Some("no-deadline"), None)
-            .unwrap()
-            .unwrap();
+        let other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             drop(other);
@@ -1082,12 +1080,13 @@ mod tests {
         releaser.join().unwrap();
         assert_eq!(result["gpu_slot"]["waited_for"], "slot", "{result}");
         assert!(result["gpu_wait_ms"].as_f64().unwrap() >= 300.0, "{result}");
-        // Other requests in this process can still be waiting for their own slots.
+        // Parallel unit tests may have their own live waits in this process.
+        let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
-            !waits()
+            waits
                 .iter()
-                .any(|row| row["holders"][0]["session_id"] == "no-deadline"),
-            "no wait is reported once admitted"
+                .all(|w| w.thread != std::thread::current().id()),
+            "this command no longer reports a wait once admitted"
         );
     }
 

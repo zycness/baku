@@ -475,8 +475,8 @@ fn an_mcp_client_reconnects_after_the_idle_shutdown() {
     client.close();
 }
 
-/// What the old log line promises: an idle GPU session drops Blender and gives its
-/// VRAM back.
+/// An eligible idle GPU scene remains addressable as parked. Its worker,
+/// socket and GPU context retire at the configured idle deadline.
 ///
 ///   cargo test -p ba-daemon --test idle_shutdown -- --ignored --test-threads=1
 #[test]
@@ -495,23 +495,54 @@ fn gpu_idle_shutdown_releases_vram() {
 
     let ping = call(&client, "session.ping", json!({"init_gpu": true}));
     assert_eq!(ping["gpu"]["enabled"], json!(true), "{ping}");
-    let held = ba_supervisor::vram::process_vram_mib()
-        .and_then(|used| used.get(&pid).copied())
-        .unwrap_or(0);
+    let held =
+        ba_supervisor::vram::process_vram_mib().map(|used| used.get(&pid).copied().unwrap_or(0));
+    if let Some(mib) = held {
+        assert!(mib > 0, "expected a GPU context before idle expiry");
+    }
     drop(client);
-
+    let start = Instant::now();
     assert!(
         wait_exit(&manager, &session, pid, Duration::from_secs(10 * IDLE_SECS)),
-        "GPU daemon {pid} outlived its {IDLE_SECS}s idle limit (holding {held} MiB)"
+        "GPU daemon {pid} outlived its {IDLE_SECS}s idle limit (holding {held:?} MiB)"
     );
     let log = log_at(&log_file);
-    assert!(log.contains("idle timeout"), "{log}");
+    assert!(log.contains("parked on idle timeout"), "{log}");
+    assert!(!record.socket_path.exists());
     assert!(
         manager.read_record(&session).is_none(),
-        "a clean idle shutdown must remove the session record"
+        "the retired worker kept its physical record"
     );
-    let left = ba_supervisor::vram::process_vram_mib()
-        .and_then(|used| used.get(&pid).copied())
-        .unwrap_or(0);
-    assert_eq!(left, 0, "the exited daemon still holds {left} MiB of VRAM");
+    let listed = ba_supervisor::logical::list(&manager.runtime_root).unwrap();
+    assert_eq!(listed["sessions"], json!([session]), "{listed}");
+    assert_eq!(
+        listed["entries"],
+        json!([{"session":session,"state":"parked"}]),
+        "{listed}"
+    );
+    assert!(
+        !manager.liveness(&session).unwrap().is_alive(),
+        "listing woke the scene"
+    );
+    eprintln!(
+        "idle timeout: worker {pid} exited in {:?}, {listed}",
+        start.elapsed()
+    );
+    if let Some(mib) = held {
+        // Driver accounting may trail process exit.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = ba_supervisor::vram::process_vram_mib()
+                .map(|used| used.get(&pid).copied().unwrap_or(0));
+            if left == Some(0) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "exited worker {pid} VRAM: {left:?} MiB"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("idle worker {pid}: {mib} -> 0 MiB");
+    }
 }

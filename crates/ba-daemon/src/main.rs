@@ -28,11 +28,12 @@ fn usage() {
            --token TOKEN            Required request token (or BAKU_TOKEN)\n\
            --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
                                     Default: BAKU_GPU, else config gpu (auto = when a usable GPU\n\
-                                    device exists). Initialised lazily: no VRAM is held while idle.\n\
+                                    device exists). Idle workers may checkpoint and exit to release VRAM.\n\
            --no-gpu                 Force GPU-free mode\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
            --no-idle                Disable idle shutdown\n\
            --config PATH            Config file to load/persist (default: the platform config folder)\n\
+           --residency              Count this worker against the residency limit even without GPU\n\
            --max-jobs N             Finished jobs kept for job.list (default 256)\n\
            --log-level LEVEL        trace|debug|info|warn|error\n\
            -h, --help               Show this help\n",
@@ -54,6 +55,7 @@ fn main() {
         ..ServerOptions::default()
     };
     // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
+    let mut manage_cpu = false;
     let mut gpu_flag: Option<(bool, String)> = None;
     if std::env::var_os("BAKU_GPU").is_none()
         && let Ok(raw) = std::env::var("BA_INIT_GPU")
@@ -90,6 +92,10 @@ fn main() {
             }
             "--gpu" | "--init-gpu" => {
                 gpu_flag = Some((true, "--gpu".to_string()));
+                index += 1;
+            }
+            "--residency" => {
+                manage_cpu = true;
                 index += 1;
             }
             "--no-gpu" => {
@@ -206,7 +212,7 @@ fn main() {
     );
     point_temp_at(&session_dir);
 
-    let served = ba_daemon::serve_session_with(opts);
+    let served = ba_daemon::serve_with_residency(opts, manage_cpu);
     // What this daemon compiled counts against the bound too.
     trim_shader_cache(&shader_cache, config.shader_cache_size);
     if let Err(error) = served {

@@ -9,6 +9,7 @@ pub mod image;
 pub mod jsonrpc;
 pub mod result;
 pub mod server;
+mod sessions;
 pub mod stdio;
 pub mod tools;
 
@@ -20,6 +21,7 @@ pub use server::{
     DEFAULT_PROTOCOL_VERSION, MCP_INSTRUCTIONS, McpServer, SERVER_NAME, SERVER_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
+pub use sessions::logical_call;
 pub use stdio::run_mcp_stdio;
 pub use tools::{ToolEntry, ToolIndex};
 

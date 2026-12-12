@@ -1,10 +1,10 @@
 Baku (ba): reference
 
 Model
-  One warm Blender 5.3 per named session, started by the first call. Every command has the
+  One warm Blender 5.3 per session. Every command has the
   same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
   (dots become _) and, inside script.run, `await ba.render.frame({frame: 12})`.
-  The saved .blend is the source of truth: open it once, edit the live session with
+  Open a .blend once. Edit the live scene with
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
   A round is one script.run: edit, then `await ba.session.save({path})` and
@@ -20,8 +20,12 @@ Model
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
   script.run takes the program inline as code; path only for an existing file.
-  After a ba update: session.save, then session.shutdown (the next call starts the new build);
-  a stale daemon reports daemon_stale in every result.
+  After an update: save, shut down, then open the saved file with the new build.
+
+Sessions
+  Names are shared within a runtime root. Use a unique name like film7-shot04.
+  GPU workers park safe scenes on idle; otherwise they shut down (default 10 minutes).
+  Save first: temporary checkpoints expire. Close only your own sessions.
 
 The loop
   open   session.open {path} | session.reset {width, height, fps}; references from before
@@ -139,7 +143,7 @@ Errors, jobs, config
   waiting for a GPU is not counted.
   config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
   writes the config file, which every running daemon reads.
-  Stop what you started: session.shutdown {}.
+  Use session.shutdown when done.
 
 CLI
 ```js
@@ -164,8 +168,10 @@ return out;
   `script -` reads the program from stdin; out.previews holds the renders, model-sized. The
   heredoc's EOF stands alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
-  ba daemon restart --session <name>. Exit statuses: {exit_codes}
-  Key signatures:
+  session.save, then ba daemon restart --session <name>, and session.open the file again.
+  Exit statuses: {exit_codes}
+  ba mcp --no-output-schema drops result schemas from tools/list, halving it; keep them for
+  code mode. Key signatures:
 {signatures}
   Commands (34):
 {commands}

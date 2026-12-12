@@ -34,6 +34,17 @@ fn run() -> i32 {
         }
     };
     let globals = parsed.globals;
+    // An operation key belongs to one creation command, never to a local view or admin call.
+    if globals.request_key.is_some() && !matches!(&parsed.invocation, Invocation::Run { .. }) {
+        let error = CliError::validation(
+            "--request-key applies to session.open and session.reset",
+        )
+        .with_hint(
+            "Pass it with the command it identifies, e.g. ba --request-key open-1 --session shot04 session.reset.",
+        );
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
     match parsed.invocation {
         Invocation::Help => registry_cmds::help(&globals),
         Invocation::SubHelp(text) => {
@@ -57,6 +68,7 @@ fn run() -> i32 {
         Invocation::Commands(list) => registry_cmds::commands(&globals, &list),
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
+        Invocation::SessionList(list) => run_session_list(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
         // The task system's words exist only while config `tasks` is on; read for them alone.
         Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {
@@ -95,7 +107,26 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     };
 
-    let mut resolved = match session::resolve_for_call(globals) {
+    // One keyed creation, or a command on a session still pending its reset, goes through the
+    // shared logical path; every other call keeps the CLI's direct daemon flow.
+    match session::logical_dispatch(globals, command, &params) {
+        Ok(Some(value)) => {
+            out::print_json(&value, globals.pretty);
+            return if value.get("ok") == Some(&Value::Bool(false)) {
+                ba_mcp::result::EXIT_CHECK_FAILED
+            } else {
+                0
+            };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    }
+
+    let start = session::Start::for_command(command, globals.no_start);
+    let mut resolved = match session::resolve_for_call(globals, start) {
         Ok(resolved) => resolved,
         Err(error) => {
             out::print_error(&error, globals.pretty);
@@ -113,7 +144,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     }
 
     // Named sessions the CLI may start get one recovery through the supervisor.
-    let can_start = globals.socket.is_none() && !globals.no_start;
+    let can_start = globals.socket.is_none() && start.can_start();
     let mut recovered = false;
     let mut connection = match client::Client::connect(&resolved.socket_path) {
         Ok(connection) => connection,
@@ -131,6 +162,12 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             }
         }
         Err(error) => {
+            // Attach-only commands never replace a session: one that just exited is gone.
+            if let Some(reason) = start.attach_reason() {
+                let error = session::attach_error(&resolved.session_id, reason);
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
             let error = error.with_details(serde_json::json!({
                 "session": resolved.session_id,
                 "socket": resolved.socket_path.display().to_string(),
@@ -148,6 +185,32 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let mut result = connection.exchange(&request(&resolved));
+    if globals.socket.is_none()
+        && !globals.no_start
+        && matches!(&result,Ok(response) if response.error.as_ref().is_some_and(|e|
+            e.code==ba_protocol::ErrorCode::InvalidState && ba_supervisor::parking::refused(e.details.as_ref())))
+    {
+        drop(connection);
+        let name = &resolved.session_id;
+        let root = session::runtime_root(globals);
+        let retried = ba_supervisor::parking::after_park(&root, name)
+            .map_err(CliError::internal)
+            .and_then(|_| session::call_logical(globals, name, command, &params, None));
+        return match retried {
+            Ok(value) => {
+                out::print_json(&value, globals.pretty);
+                if value["ok"] == false {
+                    ba_mcp::result::EXIT_CHECK_FAILED
+                } else {
+                    0
+                }
+            }
+            Err(e) => {
+                out::print_error(&e, globals.pretty);
+                e.exit
+            }
+        };
+    }
     // A connection that drops before the first reply means the daemon died (e.g. it was
     // just killed and its exiting threads still held the listener). A request that was
     // never fully written can't have run, so it is retried on the recovered session; one
@@ -181,9 +244,16 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             let build = response.build.clone();
             let mut value = response.result.unwrap_or(Value::Null);
             if command == "session.shutdown" && globals.socket.is_none() {
-                session::Paths::resolve(globals.runtime_dir.as_deref())
+                let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
+                paths
                     .manager()
                     .await_shutdown_exit(&mut value, &resolved.session_id);
+                // The session is gone: tombstone its operation keys, so a retried open/reset
+                // key cannot replay a scene from the generation that just closed.
+                if let Err(error) = session::tombstone(&paths, &resolved.session_id) {
+                    out::print_error(&error, globals.pretty);
+                    return error.exit;
+                }
             }
             let mut value = attach_recovery(value, resolved.recovery.take());
             out::attach_daemon_stale(&mut value, build.as_deref(), &resolved.session_id);
@@ -278,6 +348,34 @@ fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {
     Value::Object(map)
 }
 
+/// `ba session.list [--json]`: the logical view of this runtime root.
+fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
+    let mut pretty = globals.pretty;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            // `--json` takes the word after it as its value, so a following --pretty lands here.
+            "--pretty" | "-p" => pretty = true,
+            other => {
+                let error = CliError::parse(format!("unknown argument '{other}' for session.list"))
+                    .with_hint("Usage: ba session.list [--pretty]");
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+        }
+    }
+    match session::list_logical(globals) {
+        Ok(value) => {
+            out::print_json(&value, pretty);
+            0
+        }
+        Err(error) => {
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
+    }
+}
+
 fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
     let mut operation: Option<String> = None;
@@ -359,9 +457,26 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     let name = name.unwrap_or_else(|| globals.session_name());
     let how = session::StopWait { kill };
 
+    // A restart stops before it starts, so refusing a generated handle afterwards would already
+    // have destroyed it. Refuse before stopping: generated ids are attach-only.
+    if operation == "restart" {
+        match session::generated_name(&paths, &name) {
+            Ok(true) => {
+                let error = session::generated_error(&name);
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+        }
+    }
+
     let result: Result<Value, CliError> = match operation.as_str() {
         "list" => Ok(session::list_sessions(&paths)),
-        "start" => session::ensure_session(&paths, &name, true)
+        "start" => session::ensure_session(&paths, &name, session::Start::Auto)
             .and_then(|_| session::session_status(&paths, &name)),
         "status" => session::session_status(&paths, &name),
         "stop" if all => session::stop_all_sessions(&paths, how),
@@ -369,7 +484,7 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         "stop" => session::stop_session(&paths, &name, how),
         "restart" => session::stop_session(&paths, &name, session::StopWait { kill: true })
             .and_then(|_| {
-                session::ensure_session(&paths, &name, true)
+                session::ensure_session(&paths, &name, session::Start::Auto)
                     .and_then(|_| session::session_status(&paths, &name))
             }),
         other => Err(

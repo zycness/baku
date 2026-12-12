@@ -5,15 +5,17 @@ description: Drive Blender 5.3 through Baku (the `ba` CLI) - open a .blend once 
 
 # Baku
 
-Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. The saved `.blend` is the source of truth.
+Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. Commands act on the live scene; the saved `.blend` is only what `session.open` reads and `session.save` writes.
+
+**Pooled MCP:** start with `session_open({session:"film7-shot04",path})` or `session_reset({})` before your first script. Both replace a named scene or return a new id if unnamed. Reuse the returned id in `script_run({session,code})` and `job_wait({session,job_id})`. Reconnect with `session_list({})`, never by reopening. Use one `request_key` per open/reset and reuse it for retries within 24 hours. An unused anonymous foreground reset expires after 10 minutes.
 
 ## The loop
 
-1. **Open once.** In the first round, `await ba.session.open({path})` opens an existing file and `await ba.session.reset({width, height, fps})` starts an empty scene: no objects, camera, light or world until you make them, and frames 1–250 until you set the range. Never open the same source file again: later rounds edit the live session.
+1. **Open once.** Skip this step if the pooled tool already opened or reset the scene. Otherwise, `await ba.session.open({path})` opens an existing file and `await ba.session.reset({width, height, fps})` starts an empty scene: no objects, camera, light or world until you make them, and frames 1–250 until you set the range. Both replace the live scene and drop unsaved edits, so `snapshot.save` first if in doubt. Never open the same source file again: later rounds edit the live scene, and the .blend changes only when `session.save` writes it.
 2. **Read once.** `await ba.scene.inspect({})` gives the scene (narrow it with `type_filter`, `name_prefix`, `limit`); `await ba.scene.object_inspect({name})` gives one object. After an edit that succeeded, look at the render instead of reading again.
 3. **One round is one script:** edit, `await ba.session.save({path})`, render a still or a contact sheet, return a small result, then look at the model-sized images listed in `previews` (keep the output files).
 4. **Render the range** with a top-level `render.sequence` that encodes the MP4 in the same call ("Renders").
-5. **Stop** with `ba --session <name> session.shutdown`. An idle session can hold GPU memory.
+5. **Stop** with `session.shutdown` (`ba --session <name> session.shutdown`; MCP: `session_shutdown`). An idle session can hold GPU memory; save first, since a session that ends loses unsaved edits.
 
 A round from Code Mode (in a plain shell, run the same heredoc):
 
@@ -48,11 +50,13 @@ return {result, result_file, truncated, warnings, problems};
 
 ## Sessions
 
-- Pass `--session <name>` on every call. The first scene call starts it. Check `session.info` → `gpu.enabled`, `gpu.reason` and, after initialization, `gpu.renderer` (it may be software). On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
+- On the CLI use `ba --session <name>`; legacy MCP selects at launch (`--session`, then `BAKU_SESSION`, then `default`) and switches with `ba_session_use`. A name is one live scene in one runtime root (`~/.baku`, `BAKU_RUNTIME_DIR` or `--runtime-dir`), and `session_list` sees only that root. Names are addresses, not credentials: use a unique prefix in a shared root and close only sessions you created.
+- Check `session.info` → `gpu.enabled`, `gpu.reason` and, after initialization, `gpu.renderer` (it may be software). On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
+- Pass absolute paths: `//` is relative to the open .blend and `~` is home; an MCP server starts in its working directory.
 - A session runs one command at a time. Do parallel work in a second session with another name.
-- `session.open`, `session.reset` and `snapshot.restore` replace the file: get `C.scene` and `D.*` again after them (old references throw "stale").
-- After a Baku update, or when a result says `daemon_stale` or a call is refused naming two protocol versions: `session.save`, then `session.shutdown`, and restart the `baku` MCP server if you use one. The next call starts the new build.
-- `ba daemon list` lists the running sessions; check that a session stopped with it, not with `pgrep`.
+- `session.open`, `session.reset` and `snapshot.restore` replace the live scene and its filepath: get `C.scene` and `D.*` again after them (old references throw "stale").
+- After a Baku update, or when a result says `daemon_stale` or a call is refused naming two protocol versions: `session.save`, then `session.shutdown`, and restart the `baku` MCP server if you use one. Open the saved file in a new session to use the new build.
+- `ba daemon list` lists the running sessions (MCP: `session_list`); check that a session stopped with it, not with `pgrep`.
 
 ## Scripts
 

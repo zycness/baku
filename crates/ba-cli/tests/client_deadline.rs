@@ -337,7 +337,9 @@ fn mcp_waits_for_a_script_longer_than_the_silence_limit() {
     );
     drop(input);
     finish(mcp);
-    ok(&runtime.run(session, &["session.shutdown"], ""));
+    // Legacy EOF closed its private worker. Shutdown must not boot a replacement.
+    let gone = error(&runtime.run(session, &["session.shutdown"], ""));
+    assert_eq!(gone["code"], "NOT_FOUND", "{gone}");
 }
 
 /// A GPU-free scene whose Cycles CPU render runs until it is cancelled: a million samples a

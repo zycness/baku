@@ -246,6 +246,9 @@ impl Job {
 
 #[derive(Serialize, Default)]
 pub struct Model {
+    /// The daemon incarnation in every submission's id (new ids only).
+    #[serde(skip)]
+    incarnation: Option<String>,
     /// The empties A, B, C and J0 (J0's job properties follow from the jobs, not from here).
     scene: Scene,
     jobs: Vec<Job>,
@@ -1260,10 +1263,49 @@ impl Jobs {
                 format!("submit reply {} ({} known jobs)", r.result, m.jobs.len()),
             ));
         }
-        let seq = id
-            .trim_start_matches("job-")
+        // New ids are job-<incarnation>-<sequence>: unique to the daemon process and never
+        // reused by a later one. Within one daemon the sequence (submission order) increases.
+        let Some(rest) = id.strip_prefix("job-") else {
+            return Err(fail("M-JOB-1@submit", format!("job id {id}")));
+        };
+        let parts: Vec<&str> = rest.split('-').collect();
+        let [incarnation, sequence] = parts.as_slice() else {
+            return Err(fail(
+                "M-JOB-1@submit",
+                format!("job id {id} is not job-<incarnation>-<sequence>"),
+            ));
+        };
+        let (incarnation, sequence) = (*incarnation, *sequence);
+        if incarnation.is_empty()
+            || incarnation.len() > 32
+            || !incarnation.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Err(fail(
+                "M-JOB-1@submit",
+                format!("job id {id} has an invalid incarnation"),
+            ));
+        }
+        let seq = sequence
             .parse::<u64>()
-            .map_err(|_| fail("M-JOB-1@submit", format!("job id {id}")))?;
+            .map_err(|_| fail("M-JOB-1@submit", format!("job id {id} has no sequence")))?;
+        match &m.incarnation {
+            Some(known) if known.as_str() != incarnation => {
+                return Err(fail(
+                    "M-JOB-1@submit",
+                    format!("job id {id} changed incarnation {known}"),
+                ));
+            }
+            None => m.incarnation = Some(incarnation.to_string()),
+            _ => {}
+        }
+        // Concurrency permits out-of-order replies. Sequence numbers must
+        // be unique; the FIFO check below compares actual start times.
+        if seq == 0 || m.jobs.iter().any(|job| job.seq == seq) {
+            return Err(fail(
+                "M-JOB-1@submit",
+                format!("duplicate or zero sequence in {id}"),
+            ));
+        }
         m.jobs.push(Job {
             id,
             seq,

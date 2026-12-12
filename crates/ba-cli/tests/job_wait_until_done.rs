@@ -115,13 +115,17 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(runtime: &Runtime, session: &str) -> Self {
+    fn spawn(runtime: &Runtime, session: &str) -> Self {
         let mut child = runtime
             .command(session, &["mcp"])
             .spawn()
             .expect("spawn ba mcp");
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut mcp = Self { child, out };
+        Self { child, out }
+    }
+
+    fn start(runtime: &Runtime, session: &str) -> Self {
+        let mut mcp = Self::spawn(runtime, session);
         mcp.send(
             json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {},
@@ -208,4 +212,66 @@ fn the_mcp_job_wait_without_timeout_returns_the_ended_job_and_reports_progress()
         counts.windows(2).all(|w| w[0] < w[1]),
         "progress must increase: {counts:?}"
     );
+}
+
+#[test]
+fn pooled_sessions_survive_reconnect_and_route_jobs_by_handle() {
+    let runtime = Runtime::new("pooled");
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    let mut mcp = Mcp::spawn(&runtime, "ignored");
+    mcp.send(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":{"_meta":meta}}));
+    let (catalog, _) = mcp.until(0);
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    assert!(
+        tool("script_run")["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session"))
+    );
+    assert!(tool("session_reset")["inputSchema"]["properties"]["session"].is_object());
+    assert!(tool("session_list")["inputSchema"]["properties"]["session"].is_null());
+    let (a, _) = mcp.call(1, "session_reset", json!({"width":320}), meta.clone());
+    let (b, _) = mcp.call(2, "session_reset", json!({"width":640}), meta.clone());
+    let a = a["session"].as_str().unwrap();
+    let b = b["session"].as_str().unwrap();
+    assert_ne!(a, b);
+    let (job, _) = mcp.call(
+        3,
+        "script_run",
+        json!({"session":a,"code":"return C.scene.render.resolution_x","background":true}),
+        meta.clone(),
+    );
+    drop(mcp);
+    let mut mcp = Mcp::spawn(&runtime, "different");
+    let (list, _) = mcp.call(4, "session_list", json!({}), meta.clone());
+    let ids = list["sessions"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&json!(a)) && ids.contains(&json!(b)));
+    let (done, _) = mcp.call(
+        5,
+        "job_wait",
+        json!({"session":a,"job_id":job["job_id"]}),
+        meta.clone(),
+    );
+    assert_eq!(done["result"]["result"], 320, "{done}");
+    mcp.call(6, "session_shutdown", json!({"session":a}), meta.clone());
+    for args in [json!({}), json!({"session":a})] {
+        mcp.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session_ping","arguments":args,"_meta":meta}}));
+        assert_eq!(mcp.until(7).0["result"]["isError"], true);
+    }
+    let (scene, _) = mcp.call(
+        8,
+        "script_run",
+        json!({"session":b,"code":"return C.scene.render.resolution_x"}),
+        meta.clone(),
+    );
+    assert_eq!(scene["result"], 640);
+    mcp.call(9, "session_shutdown", json!({"session":b}), meta.clone());
+    let (list, _) = mcp.call(10, "session_list", json!({}), meta);
+    assert_eq!(list["sessions"], json!([]));
 }

@@ -213,7 +213,13 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != effective_uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} belongs to another user", path.display()),
+            ));
+        }
         let mode = meta.permissions().mode() & 0o777;
         if mode != 0o700 {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;

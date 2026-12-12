@@ -934,6 +934,7 @@ fn shipped_text_names_paths_and_commands_that_exist() {
         .names()
         .into_iter()
         .chain(functions.iter().map(|f| f.name.clone()))
+        .chain(["session.list".to_string()]) // supervisor-only CLI command
         .collect();
     let config_keys: BTreeSet<String> = ba_spec::guide::config_keys(&specs).into_iter().collect();
     let namespaces: BTreeSet<String> = commands

@@ -17,6 +17,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
     text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths DIRS]\n");
     text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
+    text.push_str("  ba session.list [--pretty]  running, starting, pending and parked ids in this runtime root (starts none)\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
     text.push_str(if cfg!(windows) {
         "    exited (up to 15 s; --kill then force-ends the session's own processes)\n"
@@ -44,6 +45,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  --runtime-dir PATH  runtime folder (default: $BAKU_RUNTIME_DIR or ~/.baku)\n");
     text.push_str("  --pretty            pretty-print JSON output\n");
     text.push_str("  --no-start          never auto-start a daemon\n");
+    text.push_str("  --request-key KEY   stable retry key for session.open/session.reset (one logical call, replayed)\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");
     text.push_str("Environment:\n");
     text.push_str("  BAKU_GPU=auto|1|0       spawn the daemon with or without a GPU backend, also from ba mcp\n                                   (default: config gpu, auto = when a usable GPU device exists)\n");
@@ -178,6 +180,16 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     let Some(name) = name else {
         return help(globals);
     };
+    // The CLI's own subcommands are not in the registry; session.list, the README's way to
+    // find ids, included. Describe answers them with their usage.
+    if let Some(text) = crate::args::subcommand_help(&name, None) {
+        if as_json {
+            output::print_json(&json!({"name": name, "usage": text}), globals.pretty);
+        } else {
+            output::print_text(text);
+        }
+        return 0;
+    }
 
     let registry = SpecRegistry::load_all();
     let Some(spec) = registry.describable(&name) else {

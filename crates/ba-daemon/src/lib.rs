@@ -44,6 +44,18 @@
 //!   `--idle-shutdown`), no client connections and no queued/running jobs, the
 //!   actor returns, the engine is dropped (`ba_shutdown`) releasing VRAM, and the
 //!   socket file disappears. `--idle-shutdown 0` disables it.
+//! * **Unclaimed eager starts**: `BAKU_UNCLAIMED` (`1`, or a number of seconds;
+//!   see [`unclaimed_lease_from_env`]) marks a daemon started on spec for a caller that
+//!   has not used it yet. Its first authenticated *operation* claims it; liveness probes
+//!   (`session.ping`, `job.*`, `config.get`) do not, and `session.ping` reports
+//!   `unclaimed` and `lease_expires_in_s`. If none arrives within the lease (90 s by
+//!   default) the daemon exits like an idle one. A claimed session, and any queued or running
+//!   job, is never ended by the lease; a caller's EOF only closes its connection, never a
+//!   session (closing a session it started is the client's decision, DESIGN §2 EOF row).
+//! * **Scene-replacing commands**: a top-level `session.open`/`session.reset`, sent or
+//!   `background: true`, is refused unrun with `INVALID_STATE` (`details.reason` =
+//!   `SESSION_BUSY`) while a job is queued or running: it is never delayed behind that job
+//!   and never wipes the scene the job built.
 //!
 //! All handlers run on the main thread; job control and progress are the only
 //! cross-thread surface.
@@ -161,6 +173,36 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 /// How often the daemon checks that its socket and life lock files are still its own.
 const WATCH_TICK: Duration = Duration::from_millis(200);
 
+/// The lease of a session started eagerly for a caller that has not used it yet, when
+/// `BAKU_UNCLAIMED=1`.
+const MAX_UNCLAIMED_SECS: u64 = 24 * 60 * 60;
+pub const UNCLAIMED_LEASE: Duration = Duration::from_secs(90);
+
+/// The eager-start lease from `BAKU_UNCLAIMED`: unset, empty, `0` or false means none (the
+/// default); `1`/`true`/`yes`/`on` means [`UNCLAIMED_LEASE`]; a number is that many seconds.
+///
+/// A caller that starts a worker before anything is known to be needed sets it: the first
+/// authenticated operation claims the session, liveness probes do not, and an unclaimed session
+/// exits when the lease ends, so a lost reply leaves no worker (and no VRAM) behind.
+pub fn unclaimed_lease_from_env() -> Option<Duration> {
+    let raw = std::env::var("BAKU_UNCLAIMED").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => None,
+        "1" | "true" | "yes" | "on" => Some(UNCLAIMED_LEASE),
+        other => match other.parse::<u64>() {
+            // At most a day: a typo must not warm a worker forever.
+            Ok(secs) if secs > 0 => Some(Duration::from_secs(secs.min(MAX_UNCLAIMED_SECS))),
+            _ => {
+                eprintln!(
+                    "ba-daemon: warning: ignoring BAKU_UNCLAIMED={}; use 1 or a number of seconds",
+                    raw.trim()
+                );
+                None
+            }
+        },
+    }
+}
+
 /// Watch the session's two files until `stop` disconnects. A socket file removed or replaced
 /// under the daemon is bound again (holding the lock, the daemon owns the path; clients find it
 /// only there). A life lock file removed or replaced means every other process now sees the
@@ -253,7 +295,12 @@ pub fn serve_session(
 ///
 /// Returns `Ok(())` after the engine has been dropped and the socket removed;
 /// any initialisation or bind failure is returned as a human-readable message.
-pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
+pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
+    serve_with_residency(opts, false)
+}
+
+/// Explicitly share the host residency domain even for GPU-free workers.
+pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result<(), String> {
     let _ = ba_commands::BUILD.set((
         env!("BA_BUILD_VERSION"),
         env!("BA_BUILD_COMMIT"),
@@ -298,6 +345,44 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     );
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
         .map_err(|e| format!("cannot create {}: {}", scratch.display(), e))?;
+    // Acquire in the process that owns the context, before the first Blender
+    // call, including on direct daemon launches. The kernel releases a dead
+    // owner's permit; no parent/child transfer window exists.
+    let (policy, _) = config::load_config();
+    policy.validate_host_policy()?;
+    // Verify the launch decision again under the life lock, before
+    // reserving a permit or touching the GPU, including on direct launch.
+    let parked_gpu = ba_supervisor::parking::worker_gpu(&opts.runtime_root, &opts.session_id)?;
+    if parked_gpu == Some(false) && opts.gpu {
+        return Err(
+            "SESSION_RESTORE_FAILED: a CPU document cannot be promoted to a GPU worker".into(),
+        );
+    }
+    let permit = if opts.gpu || manage_cpu {
+        boot::enter(Stage::Residency);
+        Some(ba_supervisor::Permit::acquire_with_prefix(
+            policy.max_gpu_sessions,
+            &ba_supervisor::gpu_slot_prefix(&policy),
+        )?)
+    } else {
+        None
+    };
+    let mut restore = ba_supervisor::parking::document(&opts.runtime_root, &opts.session_id)?;
+    if restore.is_none() && std::env::var_os("BAKU_REQUIRE_CHECKPOINT").is_some() {
+        return Err(
+            "SESSION_RESTORE_FAILED: the requested checkpoint is no longer available".into(),
+        );
+    }
+    if let Some((_, meta)) = &restore {
+        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT") {
+            return Err(
+                "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build".into(),
+            );
+        }
+        config::restore_session_overrides(
+            serde_json::from_value(meta["overrides"].clone()).map_err(|e| e.to_string())?,
+        )?;
+    }
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     boot::enter(Stage::Blender);
     let engine =
@@ -313,11 +398,34 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     boot::enter(Stage::Devices);
     let started = actor::start(&engine, &opts);
 
+    let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
+    let mut state = ba_commands::SessionState::in_dir(&opts.session_id, scratch);
+    // The lifetime flock is already exclusive. Leave the verified payload
+    // intact on every failed load or process death up to the ready boundary.
+    if let Some((dir, meta)) = &mut restore {
+        let retained = |e: String| {
+            format!(
+                "SESSION_RESTORE_FAILED: {e}; checkpoint retained at {}/scene.blend",
+                dir.display()
+            )
+        };
+        for row in meta["job_history"]["jobs"]
+            .as_array_mut()
+            .ok_or_else(|| retained("missing job records".into()))?
+        {
+            ba_supervisor::parking::resolve_previews(row, dir, Some(&state.scratch_dir))
+                .map_err(&retained)?;
+        }
+        ba_commands::checkpoint::restore(dir, meta, &engine, &mut state)
+            .and_then(|()| queue.restore(&meta["job_history"]))
+            .map_err(retained)?;
+    }
     boot::enter(Stage::Socket);
     let (listener, identity) = bind_socket(&socket_path)?;
+    if restore.is_some() {
+        ba_supervisor::parking::resumed(&opts.runtime_root, &opts.session_id)?;
+    }
     println!("READY {}", socket_path.display());
-
-    let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
     let session_id = opts.session_id.clone();
     // The task system's wake rule "a job I named ended" (config `tasks`, read as it is then).
     let (tasks_root, tasks_session) = (opts.runtime_root.clone(), session_id.clone());
@@ -335,11 +443,20 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
             );
         }
     }));
+    let unclaimed_lease = unclaimed_lease_from_env();
+    if let Some(lease) = unclaimed_lease {
+        eprintln!(
+            "[ba-daemon] unclaimed start: it exits after {} s unless its first operation claims it",
+            lease.as_secs()
+        );
+    }
     let shared = Arc::new(Shared::new(
         session_id.clone(),
         queue.clone(),
         engine.version(),
         opts.gpu,
+        parked_gpu,
+        unclaimed_lease,
     ));
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 
@@ -373,7 +490,15 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     };
 
     let runtime_root = opts.runtime_root.clone();
-    let result = actor::run(engine, opts, started, scratch, Arc::clone(&shared), rx);
+    let result = actor::run(
+        engine,
+        opts,
+        started,
+        state,
+        Arc::clone(&shared),
+        rx,
+        permit.as_ref(),
+    );
 
     // Stop the watch first, so nothing binds the socket again once it is removed below.
     drop(stop_watch);
@@ -389,11 +514,16 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     ba_commands::handlers::jobs::set_engine_ready(false);
     let _ = std::fs::remove_file(&socket_path);
     // Clean exit (session.shutdown, idle timeout): drop the session's record, then the lock.
+    if !shared.parking() && result.is_ok() {
+        ba_supervisor::parking::close(&runtime_root, &session_id)?;
+    }
     ba_supervisor::session::remove_own_record(&runtime_root, &session_id);
     if let Ok(life) = Arc::try_unwrap(life) {
         life.release();
     }
-    result
+    // Drop the park handoff only after the old socket, record and life
+    // lock are gone. Requests refused unrun can now resolve the document.
+    result.map(drop)
 }
 
 /// The line a daemon logs once at startup for the `BLENDER_AGENT_*` variables among `names`:

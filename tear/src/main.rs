@@ -20,6 +20,7 @@ mod harness;
 mod jobs;
 mod lifecycle;
 mod model;
+mod pooled;
 mod render;
 mod script;
 mod snapshots;
@@ -34,6 +35,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(script::tests());
     tests.extend(snapshots::tests());
     tests.extend(jobs::tests());
+    tests.extend(pooled::tests());
     tests
 }
 

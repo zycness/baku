@@ -263,10 +263,10 @@ impl SessionClient {
 }
 
 /// The outcome of an ensure_running call, including whether a daemon was spawned.
-pub(crate) struct EnsureOutcome {
+pub struct EnsureOutcome {
     pub client: SessionClient,
     pub recovery: Option<Value>,
-    #[allow(dead_code)]
+    /// This call spawned the daemon; false when it only attached to a healthy one.
     pub started: bool,
 }
 
@@ -279,8 +279,8 @@ pub struct SessionManager {
     pub sockets_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub locks_dir: PathBuf,
-    /// How long a booting daemon may make no progress before it is stopped ([`SILENCE_LIMIT`]; see
-    /// [`boot`]).
+    /// How long a booting daemon may make no progress in a stage before it is stopped
+    /// ([`SILENCE_LIMIT`]; [`boot::Stage::stall_budget`] adds the park wait in the residency stage).
     pub boot_stall: Duration,
     pub daemon: DaemonLauncher,
     /// Some: the caller chose GPU or GPU-free ([`Self::set_init_gpu`]); None: decided when a
@@ -505,6 +505,9 @@ impl SessionManager {
 
     fn remove_record(&self, session_id: &str) {
         if let Ok(path) = self.record_path(session_id) {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Ok(path) = self.adoption_path(session_id) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -764,6 +767,8 @@ impl SessionManager {
         socket_path: &Path,
         log_file: &Path,
     ) -> Result<()> {
+        let parked_gpu = crate::parking::worker_gpu(&self.runtime_root, session_id)
+            .map_err(SupervisorError::Internal)?;
         let program = self.resolve_daemon_program()?;
         self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
@@ -809,7 +814,17 @@ impl SessionManager {
                 .arg("--idle-shutdown")
                 .arg(self.config.idle_shutdown_secs.to_string());
         }
-        let gpu = self.gpu_decision();
+        let gpu = if parked_gpu == Some(false) {
+            GpuDecision {
+                enabled: false,
+                reason: "restoring a GPU-free document".into(),
+            }
+        } else {
+            self.gpu_decision()
+        };
+        if parked_gpu.is_some() {
+            command.env("BAKU_REQUIRE_CHECKPOINT", "1");
+        }
         if gpu.enabled {
             command.arg("--gpu");
         }
@@ -831,22 +846,44 @@ impl SessionManager {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
-        detach(&mut command);
+        detach(&mut command).map_err(|e| SupervisorError::io("detach daemon from caller", e))?;
 
+        // Setup may itself need a lock. Reserve a boot wait only at spawn.
+        let wait = crate::process::Wait::begin()
+            .map_err(|e| SupervisorError::io("wait for daemon startup", e))?;
         let mut child = command
             .spawn()
             .map_err(|e| SupervisorError::io(format!("spawn {}", program.display()), e))?;
-        boot::wait_ready(&mut child, log_file, log_start, self.boot_stall, || {
-            socket_path.exists()
-                && exchange_value(
-                    socket_path,
-                    token,
-                    "session.ping",
-                    json!({}),
-                    Duration::from_secs(1),
-                )
-                .is_ok()
-        })?;
+        if let Err(error) = boot::wait_cancellable(
+            &wait,
+            &mut child,
+            log_file,
+            log_start,
+            self.boot_stall,
+            |child| {
+                if parked_gpu.is_some() {
+                    crate::parking::cancel_wake(&self.runtime_root, session_id, child)
+                } else {
+                    boot::terminate(child)
+                }
+            },
+            || {
+                socket_path.exists()
+                    && exchange_value(
+                        socket_path,
+                        token,
+                        "session.ping",
+                        json!({}),
+                        Duration::from_secs(1),
+                    )
+                    .is_ok()
+            },
+        ) {
+            // A signal (even SIGTERM with its default disposition) skips
+            // Rust destructors. The child has been reaped at this point.
+            crate::residency::reap_waiter(&crate::gpu_slot_prefix(&self.config), child.id());
+            return Err(error);
+        }
         // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no zombie. Its
         // liveness is its lock, not this handle.
         std::thread::spawn(move || child.wait());
@@ -868,6 +905,17 @@ impl SessionManager {
     }
 
     fn start_unlocked(&self, session_id: &str, force_restart: bool) -> Result<SessionStatus> {
+        self.start_unlocked_report(session_id, force_restart)
+            .map(|(status, _)| status)
+    }
+
+    /// [`Self::start_unlocked`], also saying whether this call spawned a daemon: false when it
+    /// found a healthy one already running and the caller only attaches to it.
+    fn start_unlocked_report(
+        &self,
+        session_id: &str,
+        force_restart: bool,
+    ) -> Result<(SessionStatus, bool)> {
         self.ensure_dirs()?;
         if force_restart {
             self.stop_unlocked(session_id)?;
@@ -880,7 +928,8 @@ impl SessionManager {
                         .probe(record, Duration::from_secs(2), Some(session_id))
                         .is_some()
                 {
-                    return self.status_with_timeout(session_id, Duration::from_secs(2));
+                    let status = self.status_with_timeout(session_id, Duration::from_secs(2))?;
+                    return Ok((status, false));
                 }
                 return Err(self.unreachable(
                     session_id,
@@ -918,7 +967,12 @@ impl SessionManager {
             self.cleanup_files(&record, false);
             return Err(e);
         }
-        self.status_with_timeout(session_id, Duration::from_secs(2))
+        // A marker names one token; an older generation's must not shadow this one.
+        if let Ok(path) = self.adoption_path(session_id) {
+            let _ = std::fs::remove_file(path);
+        }
+        let status = self.status_with_timeout(session_id, Duration::from_secs(2))?;
+        Ok((status, true))
     }
 
     /// The wire protocol of the session's running daemon: its record's, else what its
@@ -944,15 +998,30 @@ impl SessionManager {
         Ok((outcome.client, outcome.recovery))
     }
 
-    pub(crate) fn ensure_running_outcome(&self, session_id: &str) -> Result<EnsureOutcome> {
+    /// [`Self::ensure_running`], also reporting whether this call spawned the daemon (a
+    /// caller that only attached must not treat the session as its own).
+    pub fn ensure_running_outcome(&self, session_id: &str) -> Result<EnsureOutcome> {
         validate_session_id(session_id)?;
         let _lock = self.lock(session_id)?;
         self.ensure_running_unlocked(session_id)
     }
 
+    /// Whether the session's scene is parked: a committed checkpoint, no live daemon. An
+    /// unreadable parked state is an error, never a guess: recovery picks its path on this.
+    fn is_parked(&self, session_id: &str) -> Result<bool> {
+        crate::parking::is_parked(&self.runtime_root, session_id).map_err(|error| {
+            SupervisorError::Internal(format!(
+                "parked state of session {session_id:?} is unreadable: {error}"
+            ))
+        })
+    }
+
     fn ensure_running_unlocked(&self, session_id: &str) -> Result<EnsureOutcome> {
         let started_at = Instant::now();
         let mut replaced = false;
+        // Whether it was parked before this call: its daemon rehydrates the checkpoint itself,
+        // rather than the crash snapshot path. Read before the spawn, which consumes it.
+        let mut parked = false;
         let mut original_error = None;
         let liveness = self.liveness(session_id)?;
         let old_pid = liveness.pid();
@@ -972,6 +1041,11 @@ impl SessionManager {
                 // A daemon shutting down refuses new work: wait for it to exit and start afresh.
                 let stopping = pong.as_ref().is_some_and(|pong| pong["stopping"] == true);
                 if pong.is_some() && !stopping {
+                    // A caller other than the one that spawned it is attaching: record that
+                    // once, so the starter does not close the session on its own EOF. A marker
+                    // that cannot be written is reported: the session could vanish at that
+                    // starter's exit, which a caller must not be handed silently.
+                    self.adopt(&record.session_id, &record.token)?;
                     let client = SessionClient::new(record.socket_path, record.token);
                     return Ok(EnsureOutcome {
                         client,
@@ -1020,6 +1094,11 @@ impl SessionManager {
                 // socket and snapshots; a crashed one leaves both behind.
                 !record.socket_path.exists()
             };
+            // A park that committed before its daemon was killed is not a crash either: the next
+            // daemon rehydrates that checkpoint, so its snapshot is not adopted over it.
+            if !stopped_as_asked {
+                parked = self.is_parked(session_id)?;
+            }
             if stopped_as_asked {
                 // It shut down as asked: nothing to recover, as if it had exited before this call.
                 original_error = None;
@@ -1027,7 +1106,9 @@ impl SessionManager {
                 self.cleanup_files(&record, false);
                 replaced = true;
             } else {
-                self.adopt_crash_snapshot(session_id);
+                if !parked {
+                    self.adopt_crash_snapshot(session_id);
+                }
                 self.cleanup_files(&record, true);
                 replaced = true;
             }
@@ -1046,8 +1127,9 @@ impl SessionManager {
             }
             // A listing prunes a crashed daemon's record; its snapshots are still in
             // the scratch folder under <session>-<pid>, so adopt them and recover as if the record
-            // were still there.
-            if self.adopt_crash_snapshot(session_id) {
+            // were still there. A parked session is not a crash: its checkpoint is its state.
+            parked = self.is_parked(session_id)?;
+            if !parked && self.adopt_crash_snapshot(session_id) {
                 replaced = true;
                 original_error = Some(
                     "previous daemon's record was pruned; its snapshot was adopted".to_string(),
@@ -1055,14 +1137,17 @@ impl SessionManager {
             }
         }
 
-        let status = self.start_unlocked(session_id, false)?;
+        let (status, spawned) = self.start_unlocked_report(session_id, false)?;
         let record =
             self.read_record(session_id)
                 .ok_or_else(|| SupervisorError::NotRegistered {
                     session_id: session_id.to_string(),
                 })?;
         let client = SessionClient::new(record.socket_path.clone(), record.token.clone());
-        let recovery = if replaced {
+        // A replaced daemon that was parked rehydrated its checkpoint in the spawn above (a resume
+        // deletes the parked payload, leaving no manifest to test), so only a crash falls back to
+        // the tracked snapshot; the same holds for a park interrupted after its commit.
+        let recovery = if replaced && !parked {
             let (restored, restore_error) = self.restore_snapshot(&client, session_id);
             Some(json!({
                 "session_id": session_id,
@@ -1080,7 +1165,7 @@ impl SessionManager {
         Ok(EnsureOutcome {
             client,
             recovery,
-            started: true,
+            started: spawned,
         })
     }
 
@@ -1234,6 +1319,100 @@ impl SessionManager {
             reason: wait.reason,
             running: wait.running,
         })
+    }
+
+    /// Where a session generation's adoption marker lives (owner-only `<id>.adopted` beside
+    /// its record). It holds the token of the generation another caller adopted; a marker left
+    /// by an older generation never matches a newer token, so no new record field (which older
+    /// binaries refuse) is needed.
+    fn adoption_path(&self, session_id: &str) -> Result<PathBuf> {
+        validate_session_id(session_id)?;
+        Ok(self.sessions_dir.join(format!("{session_id}.adopted")))
+    }
+
+    /// Whether `token`'s generation was marked adopted. An unreadable marker is an error, not
+    /// "not adopted": closing on it would end a session another caller is using.
+    fn is_adopted(&self, session_id: &str, token: &str) -> Result<bool> {
+        let path = self.adoption_path(session_id)?;
+        match std::fs::read_to_string(&path) {
+            Ok(owner) => Ok(owner.trim() == token),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(SupervisorError::io(
+                format!("read {}", path.display()),
+                error,
+            )),
+        }
+    }
+
+    /// Mark `token`'s generation adopted (caller holds the session lock, or no other process may
+    /// write it). A marker that cannot be written is returned: the starter's EOF may close the
+    /// session instead.
+    fn adopt(&self, session_id: &str, token: &str) -> Result<bool> {
+        if token.is_empty() || self.is_adopted(session_id, token)? {
+            return Ok(!token.is_empty());
+        }
+        let path = self.adoption_path(session_id)?;
+        crate::durable::write_atomic(&path, token.as_bytes())
+            .map_err(|e| SupervisorError::io(format!("write {}", path.display()), e))?;
+        Ok(true)
+    }
+
+    /// Before sending work, record adoption of the generation we connected
+    /// to. A stale registration is a failed attach, not a successful adoption.
+    pub fn mark_adopted(&self, session_id: &str, token: &str) -> Result<()> {
+        validate_session_id(session_id)?;
+        // Once adopted, this generation can never be closed by its starter's
+        // EOF. Job-control traffic need not queue behind a slow supervisor.
+        if !token.is_empty() && self.is_adopted(session_id, token)? {
+            return Ok(());
+        }
+        let _lock = self.lock(session_id)?;
+        if !token.is_empty()
+            && self
+                .read_record(session_id)
+                .is_some_and(|r| r.token == token)
+            && self.liveness(session_id)?.is_alive()
+        {
+            self.adopt(session_id, token)?;
+            return Ok(());
+        }
+        Err(SupervisorError::NotRegistered {
+            session_id: session_id.into(),
+        })
+    }
+
+    /// Close the daemon a client spawned at EOF, but only if it is still that same live
+    /// generation and no other caller attached meanwhile. Conditional and bounded: it never
+    /// signals, never starts anything, and never waits long. Returns whether shutdown was sent.
+    pub fn close_if_own(&self, session_id: &str, token: &str) -> Result<bool> {
+        validate_session_id(session_id)?;
+        let _lock = self.lock(session_id)?;
+        let Some(record) = self.read_record(session_id) else {
+            return Ok(false);
+        };
+        if record.token != token || self.is_adopted(session_id, token)? {
+            return Ok(false);
+        }
+        if !self.liveness(session_id).is_ok_and(|l| l.is_alive()) {
+            return Ok(false);
+        }
+        let asked = self
+            .probe(&record, Duration::from_millis(500), Some(session_id))
+            .is_some()
+            && exchange_value(
+                &record.socket_path,
+                &record.token,
+                "session.shutdown",
+                json!({}),
+                Duration::from_secs(1),
+            )
+            .is_ok();
+        if asked {
+            // The daemon removes its own record and socket on a clean exit; do not hold EOF
+            // for a long wind-down.
+            let _ = self.await_exit(session_id, ExitRule::Within(Duration::from_secs(1)));
+        }
+        Ok(asked)
     }
 
     /// Ask the session's daemon to exit and wait until its lock is released, by `rule`; with
@@ -1486,8 +1665,15 @@ impl SessionManager {
         validate_session_id(session_id)?;
         let (mut client, mut recovery) = self.ensure_running_ex(session_id)?;
         let mut outcome = client.call(cmd, params.clone());
+        if matches!(&outcome,Err(SupervisorError::Remote(error)) if error.code==ErrorCode::InvalidState && crate::parking::refused(error.details.as_ref()))
+        {
+            crate::parking::after_park(&self.runtime_root, session_id)
+                .map_err(SupervisorError::Internal)?;
+            (client, recovery) = self.ensure_running_ex(session_id)?;
+            outcome = client.call(cmd, params.clone());
+        }
         // A daemon shutting down refused it unrun: send it to the fresh one ensure starts.
-        if matches!(&outcome, Err(SupervisorError::Remote(error)) if error.code == ErrorCode::SessionStopping)
+        else if matches!(&outcome, Err(SupervisorError::Remote(error)) if error.code == ErrorCode::SessionStopping)
         {
             (client, recovery) = self.ensure_running_ex(session_id)?;
             outcome = client.call(cmd, params.clone());
@@ -1597,11 +1783,12 @@ pub fn remove_own_record(runtime_root: &Path, session_id: &str) {
     if validate_session_id(session_id).is_err() {
         return;
     }
-    let _ = std::fs::remove_file(
-        runtime_root
-            .join("sessions")
-            .join(format!("{session_id}.json")),
-    );
+    for name in [
+        format!("{session_id}.json"),
+        format!("{session_id}.adopted"),
+    ] {
+        let _ = std::fs::remove_file(runtime_root.join("sessions").join(name));
+    }
 }
 
 /// The protocol a session.ping answer reports; 0 for a daemon from before protocol versions.
@@ -1751,7 +1938,7 @@ fn discard_socket(path: &Path) {
 /// Start the daemon detached from the supervisor: in its own session on Unix, in no console and
 /// its own process group on Windows, so it outlives the CLI and a Ctrl+C on the terminal.
 #[cfg(unix)]
-fn detach(command: &mut Command) {
+fn detach(command: &mut Command) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
 
     // SAFETY: setsid(2) is async-signal-safe and the only action in the child before exec.
@@ -1763,14 +1950,36 @@ fn detach(command: &mut Command) {
             Ok(())
         });
     }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn detach(command: &mut Command) {
+fn detach(command: &mut Command) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
     use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
+    // CreateProcess inherits all inheritable handles, even with explicit stdio. A
+    // captured CLI's original pipes would otherwise stay open in the daemon and
+    // its caller would wait for EOF until idle shutdown. The daemon uses its log.
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: borrowed process handles; only the inheritance bit changes.
+        unsafe {
+            if GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    Ok(())
 }
 
 fn random_token() -> Result<String> {

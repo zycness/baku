@@ -20,6 +20,10 @@
 //! Overrides go through apply_env_overrides_with and a closure only; the process environment is
 //! never read or written.
 
+use ba_protocol::config::{
+    DEFAULT_GPU_SLOTS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE,
+    MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+};
 use ba_protocol::{BaConfig, ConfigError, ENV_OVERRIDES, GpuMode};
 use serde_json::{Map, Value};
 use std::fs;
@@ -35,7 +39,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let nonce = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = ba_protocol::transport::test_root().join(format!(
             "ba-tear-pbt-cfg-{tag}-{}-{nonce}",
             std::process::id()
         ));
@@ -144,7 +148,8 @@ impl RefValue {
     }
 }
 
-/// The documented defaults, written out independently of BaConfig::default().
+/// The documented defaults, taken from the protocol's named constants rather than
+/// BaConfig::default(), so a changed default shows up as a failing property.
 fn reference_default(env: &str) -> RefValue {
     match env {
         "BAKU_GPU" => RefValue::Gpu(GpuMode::Auto),
@@ -154,13 +159,13 @@ fn reference_default(env: &str) -> RefValue {
         "BAKU_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
         "BAKU_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
         "BAKU_LOG_LEVEL" => RefValue::Text("info".to_string()),
-        "BAKU_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
-        "BAKU_GPU_SLOTS" => RefValue::UInt(2),
+        "BAKU_SHADER_CACHE_SIZE" => RefValue::UInt(DEFAULT_SHADER_CACHE_SIZE),
+        "BAKU_GPU_SLOTS" => RefValue::UInt(DEFAULT_GPU_SLOTS as u64),
         "BAKU_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
         "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
         "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
         "BAKU_TASKS" => RefValue::Bool(true),
-        "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(64 * 1024 * 1024),
+        "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(DEFAULT_SCRIPT_MAX_SOURCE_BYTES),
         "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
         other => panic!("unknown reference key {other}"),
     }
@@ -395,6 +400,11 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::u64_range(0..=u64::MAX),
             path_list(),
         )),
+        r#gen::tuple((
+            r#gen::u64_range(1..=MAX_GPU_SESSIONS_CEILING as u64),
+            r#gen::u64_range(0..=MAX_PARKED_BYTES_CEILING),
+            r#gen::u64_range(0..=PARKED_TTL_SECS_CEILING),
+        )),
         r#gen::bool(),
     ))
     .map(
@@ -403,8 +413,12 @@ fn config_gen() -> Gen<BaConfig> {
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
             (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
+            (max_gpu_sessions, max_parked_bytes, parked_ttl_secs),
             tasks,
         )| BaConfig {
+            max_gpu_sessions: max_gpu_sessions as usize,
+            max_parked_bytes,
+            parked_ttl_secs,
             gpu,
             gpu_env: None,
             default_engine,

@@ -13,6 +13,10 @@
 //! direct MCP tools show the model only the text blocks, and its code mode hands a
 //! script `structuredContent` on success but only the text, as the thrown Error's
 //! message, on error.
+//!
+//! The modern (stateless) wrappers [`modern_result`] and [`modern_error`] name
+//! the target session and spell job hints as the `job_wait` tool; legacy output
+//! is unchanged.
 
 use crate::client::{
     CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
@@ -29,17 +33,89 @@ const MAX_ERROR_LINE_MESSAGE: usize = 600;
 
 /// A successful tool result: `structuredContent` is the daemon result itself.
 pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
+    format_tool_result(spec, result, true)
+}
+
+/// A successful modern (stateless) tool result: [`tool_result`] with a job
+/// acceptance's hint addressed to `session` and spelled as the `job_wait` tool.
+/// Every other result, images included, is exactly [`tool_result`]'s.
+pub fn modern_result(spec: &CommandSpec, result: &Value, session: &str) -> Value {
+    if spec.name == "scene.validate" && result["background"] != true {
+        let mut addressed = result.clone();
+        if let Some(issues) = addressed.get_mut("issues").and_then(Value::as_array_mut) {
+            for issue in issues {
+                if let Some(params) = issue
+                    .pointer_mut("/fix/params")
+                    .and_then(Value::as_object_mut)
+                {
+                    params.insert("session".into(), json!(session));
+                }
+            }
+        }
+        return format_tool_result(spec, &addressed, false);
+    }
+    if result["background"] != true {
+        return format_tool_result(spec, result, false);
+    }
+    format_tool_result(spec, &modern_acceptance(result, session), false)
+}
+
+/// A background job's acceptance as modern MCP shows it: the target session and a
+/// one-line `job_wait {"session":…, "job_id":…}` hint, which a pooled client needs
+/// because no switched-to session stands in for the routing key; it stays brief
+/// because every background reply pays for it.
+fn modern_acceptance(accepted: &Value, session: &str) -> Value {
+    let mut accepted = accepted.clone();
+    let Some(object) = accepted.as_object_mut() else {
+        return accepted;
+    };
+    let target = object
+        .get("session")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(session)
+        .to_string();
+    let job = object
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or("<job_id>")
+        .to_string();
+    object.insert(
+        "hint".to_string(),
+        json!(format!(
+            "Call job_wait {{\"session\": \"{target}\", \"job_id\": \"{job}\"}} (stream_progress: true for per-frame progress); that session's scene calls queue behind the job."
+        )),
+    );
+    object.insert("session".to_string(), json!(target));
+    object.insert("job_wait".into(), json!({"session":target,"job_id":job}));
+    accepted
+}
+
+pub(crate) fn format_tool_result(
+    spec: &CommandSpec,
+    result: &Value,
+    session_switch: bool,
+) -> Value {
     let mut structured = match result {
         Value::Object(_) => result.clone(),
         // Result schemas are objects; keep a stray scalar visible all the same.
         other => json!({"result": other}),
     };
     if structured["background"] == true {
-        mcp_job_accepted(&mut structured);
+        mcp_job_accepted(&mut structured, session_switch);
     }
-    drop_cli_lines(&mut structured);
-    let images = if spec.returns_image {
-        let (images, warnings) = take_images(&structured);
+    if session_switch || spec.name == "scene.validate" {
+        drop_cli_lines(&mut structured);
+    }
+    // job.wait wraps the command's result. Attach that result's images
+    // just as for a foreground render, never on each status poll.
+    let waited = spec.name == "job.wait" && structured["state"] == "succeeded";
+    let images = if spec.returns_image || waited {
+        let (images, warnings) = take_images(if waited {
+            &structured["result"]
+        } else {
+            &structured
+        });
         for warning in warnings {
             add_warning(&mut structured, warning);
         }
@@ -150,11 +226,14 @@ pub(crate) fn tool_text(value: &Value) -> Value {
 
 /// A background job's acceptance as MCP shows it: the daemon's CLI-only `cli` line gives way to
 /// the [`SESSION_TOOL`] switch, the way to keep working while the job holds this session.
-fn mcp_job_accepted(accepted: &mut Value) {
+fn mcp_job_accepted(accepted: &mut Value, session_switch: bool) {
     let Some(object) = accepted.as_object_mut() else {
         return;
     };
     object.remove("cli");
+    if !session_switch {
+        return;
+    }
     let session = object
         .get("session")
         .and_then(Value::as_str)
@@ -172,13 +251,57 @@ fn mcp_job_accepted(accepted: &mut Value) {
 /// A failed tool call. `command` is the called command; a validation error then
 /// names [`DESCRIBE_TOOL`] for the parameter types and defaults the compact inputSchema leaves out.
 pub fn tool_error_result(error: &ClientError, command: Option<&str>) -> Value {
-    let structured = error_value(error, command);
+    error_result(error_value(error, command))
+}
+
+/// [`tool_error_result`]'s envelope around an error object already built.
+fn error_result(structured: Value) -> Value {
     let text = format!("{}\n{structured}", error_line(&structured));
     json!({
         "content": [{"type": "text", "text": text}],
         "structuredContent": structured,
         "isError": true,
     })
+}
+
+/// A failed modern (stateless) tool call: [`tool_error_result`] with the target
+/// `session` in the error and hints that fit MCP (no `ba_session_use`, no daemon
+/// autostart; job hints use the `job_wait` tool).
+pub fn modern_error(error: &ClientError, command: &str, session: &str) -> Value {
+    let mut structured = error_value(error, Some(command));
+    if let Some(object) = structured.as_object_mut() {
+        let hint = object
+            .get("fix_hint")
+            .and_then(Value::as_str)
+            .map(|hint| modern_hint(hint, command, session));
+        if let Some(hint) = hint {
+            object.insert("fix_hint".to_string(), json!(hint));
+        }
+        object.insert("session".to_string(), json!(session));
+    }
+    error_result(structured)
+}
+
+/// A daemon or client hint as a modern response shows it: the legacy session
+/// switch and daemon autostart give way to calls that carry the session.
+fn modern_hint(hint: &str, command: &str, session: &str) -> String {
+    if hint.contains("ba_session_use") {
+        return format!(
+            "Job ids belong to one session. Call session_list for live sessions, then call {} again with the owning \"session\".",
+            command.replace('.', "_")
+        );
+    }
+    if hint.contains("next call auto-starts") {
+        return format!(
+            "Session '{session}' is not reachable. Call session_list for live sessions; session_open with \"session\": \"{session}\" and a path creates or replaces it."
+        );
+    }
+    if hint.contains("ba daemon start") {
+        return format!(
+            "Call session_list for live sessions; session_open with \"session\": \"{session}\" and a path creates or replaces it."
+        );
+    }
+    hint.to_string()
 }
 
 /// The error object every tool error carries, whether ba-mcp or the daemon raised
@@ -210,7 +333,7 @@ pub fn error_value(error: &ClientError, command: Option<&str>) -> Value {
         out.insert(
             "describe".into(),
             json!(format!(
-                "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for every parameter with its type and default (code mode: await tools.ba.{DESCRIBE_TOOL}({{command: \"{command}\"}}))."
+                "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for every parameter with its type and default (code mode: await tools.baku.{DESCRIBE_TOOL}({{command: \"{command}\"}}))."
             )),
         );
     }
@@ -306,12 +429,32 @@ pub fn error_catalog() -> Value {
         (
             CODE_CONNECTION_ERROR,
             "The client cannot reach the session's daemon, or the daemon closed the connection.",
-            "Start the session (ba daemon start); the next call auto-starts it and restores the last snapshot. A mutating call whose connection dropped may have run: check the scene first.",
+            "Check session_list for the original session. A mutating call whose connection dropped may have run: inspect the scene before retrying.",
         ),
         (
             CODE_DAEMON_ERROR,
             "MCP: the session daemon could not be started.",
             "Read the message and the daemon log; check the Blender library path and config.",
+        ),
+        (
+            "SERVER_BUSY",
+            "The pooled startup or lock wait budget is full.",
+            "Retry after another startup or wait completes.",
+        ),
+        (
+            "SESSION_CAPACITY",
+            "All GPU resident slots are occupied or the checkpoint budget is exhausted.",
+            "Finish a job or save and close a session you own before trying again.",
+        ),
+        (
+            "SESSION_RESTORE_FAILED",
+            "The parked scene could not be restored safely.",
+            "Check the build and checkpoint files. The checkpoint is retained on restore failure.",
+        ),
+        (
+            "OUTCOME_UNKNOWN",
+            "The request may have run but its result could not be confirmed.",
+            "Check session_info or job_list. Do not repeat a mutation blindly.",
         ),
         (
             CODE_PROTOCOL_ERROR,
@@ -353,7 +496,7 @@ pub use ba_protocol::error::{
 pub fn retryable(code: &str) -> bool {
     match serde_json::from_value::<ErrorCode>(json!(code)) {
         Ok(code) => code.is_retryable(),
-        Err(_) => code == CODE_TIMEOUT || code == CODE_CONNECTION_ERROR,
+        Err(_) => code == CODE_TIMEOUT || code == CODE_CONNECTION_ERROR || code == "SERVER_BUSY",
     }
 }
 
@@ -462,5 +605,171 @@ mod tests {
         assert!(retryable("CONNECTION_ERROR"));
         assert!(!retryable("NOT_FOUND"));
         assert!(!retryable("PROTOCOL_ERROR"));
+    }
+
+    fn spec(name: &str, returns_image: bool) -> CommandSpec {
+        CommandSpec {
+            name: name.to_string(),
+            category: "test".to_string(),
+            summary: String::new(),
+            description: String::new(),
+            side_effects: String::new(),
+            cost_hint: String::new(),
+            params_schema: json!({"type": "object"}),
+            result_schema: json!({"type": "object"}),
+            examples: Vec::new(),
+            mutating: false,
+            scene_write: ba_spec::schema::SceneWrite::Never,
+            returns_image,
+            plane: ba_spec::CommandPlane::Scene,
+        }
+    }
+
+    /// A tool result's structuredContent, checked against its first text block.
+    fn payload(tool: &Value) -> Value {
+        let text = tool["content"][0]["text"].as_str().expect("text content");
+        let structured = tool["structuredContent"].clone();
+        assert_eq!(
+            serde_json::from_str::<Value>(text.lines().last().unwrap()).unwrap(),
+            structured
+        );
+        structured
+    }
+
+    fn acceptance(cmd: &str) -> Value {
+        json!({
+            "accepted": true, "background": true, "job_id": "job-000001",
+            "cmd": cmd, "state": "queued", "session": "shots",
+            "hint": "Call job.wait {\"job_id\": \"job-000001\"} for the result.",
+            "cli": "ba --session shots job.wait --job_id job-000001",
+        })
+    }
+
+    #[test]
+    fn modern_acceptance_hints_the_session_and_job_wait() {
+        let spec = spec("render.frame", false);
+        let result = modern_result(&spec, &acceptance("render.frame"), "shots");
+        let structured = payload(&result);
+        assert_eq!(structured["accepted"], true);
+        assert_eq!(structured["session"], "shots");
+        assert!(structured.get("cli").is_none());
+        // The hint carries the arguments a script can copy straight into the call; it is
+        // kept short because every background reply is paid for by every session.
+        assert_eq!(
+            structured["job_wait"],
+            json!({"session": "shots", "job_id": "job-000001"})
+        );
+        let hint = structured["hint"].as_str().unwrap();
+        assert_eq!(
+            hint,
+            "Call job_wait {\"session\": \"shots\", \"job_id\": \"job-000001\"} \
+             (stream_progress: true for per-frame progress); that session's scene calls queue \
+             behind the job."
+        );
+        assert!(!hint.contains("ba_session_use"), "{hint}");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+
+        // Legacy keeps its switched-session hint and drops only the CLI line.
+        let legacy = tool_result(&spec, &acceptance("render.frame"));
+        assert!(legacy["structuredContent"].get("cli").is_none());
+        assert!(
+            legacy["structuredContent"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("ba_session_use")
+        );
+    }
+
+    #[test]
+    fn modern_acceptance_supplies_a_missing_session() {
+        let result = modern_result(
+            &spec("scene.inspect", false),
+            &json!({"background": true, "job_id": "job-2", "hint": "Call job.wait"}),
+            "shot04",
+        );
+        let structured = payload(&result);
+        assert_eq!(structured["session"], "shot04");
+        assert!(
+            structured["hint"]
+                .as_str()
+                .unwrap()
+                .contains("job_wait {\"session\": \"shot04\", \"job_id\": \"job-2\"}")
+        );
+    }
+
+    #[test]
+    fn modern_errors_name_the_session_and_modern_tools() {
+        let error = ClientError::new("VALIDATION_ERROR", "Invalid parameters")
+            .with_hint("Run `ba describe render.frame` for types.")
+            .with_details(json!({"command": "render.frame", "cli": "ba render.frame"}));
+        let result = modern_error(&error, "render.frame", "shot04");
+        assert_eq!(result["isError"], true);
+        let structured = payload(&result);
+        assert_eq!(structured["session"], "shot04");
+        assert_eq!(structured["code"], "VALIDATION_ERROR");
+        assert_eq!(structured["details"], json!({"command": "render.frame"}));
+        let hint = structured["fix_hint"].as_str().unwrap();
+        assert_eq!(
+            hint,
+            "Call ba_describe {\"command\": \"render.frame\"} for types."
+        );
+        assert!(
+            structured["describe"]
+                .as_str()
+                .unwrap()
+                .contains("ba_describe {\"command\": \"render.frame\"}")
+        );
+
+        // The legacy error is unchanged: no target, same keys.
+        let legacy = tool_error_result(&error, Some("render.frame"));
+        assert!(legacy["structuredContent"].get("session").is_none());
+        assert_eq!(legacy["structuredContent"]["fix_hint"], hint);
+    }
+
+    #[test]
+    fn modern_errors_replace_legacy_session_and_autostart_hints() {
+        let error = ClientError::new("NOT_FOUND", "Unknown job").with_hint(
+            "Switch with ba_session_use {\"name\": \"shots\"}, then call job_wait again.",
+        );
+        let structured = payload(&modern_error(&error, "job.wait", "main"));
+        let hint = structured["fix_hint"].as_str().unwrap();
+        assert!(!hint.contains("ba_session_use"), "{hint}");
+        assert!(
+            hint.contains("session_list") && hint.contains("job_wait"),
+            "{hint}"
+        );
+
+        let error = ClientError::new("CONNECTION_ERROR", "no daemon socket")
+            .with_hint("Start the session (ba daemon start); the next call auto-starts it.");
+        let structured = payload(&modern_error(&error, "session.ping", "shot04"));
+        let hint = structured["fix_hint"].as_str().unwrap();
+        assert!(!hint.contains("auto-starts") && !hint.contains("ba daemon start"));
+        assert!(
+            hint.contains("session_list") && hint.contains("'shot04'"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn modern_results_keep_images_and_user_data() {
+        let path = std::env::temp_dir().join(format!(
+            "ba-mcp-modern-result-{}-{:?}.png",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\npixels").unwrap();
+        let result = modern_result(
+            &spec("render.frame", true),
+            &json!({"custom": {"keep": 1}, "preview": {"path": path.display().to_string()}}),
+            "shot04",
+        );
+        let structured = payload(&result);
+        assert_eq!(structured["custom"], json!({"keep": 1}));
+        assert!(structured.get("warnings").is_none());
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        std::fs::remove_file(path).ok();
     }
 }

@@ -2,7 +2,9 @@
 //! Every handler executes on Blender main thread with direct FFI access to BlenderEngine.
 
 pub mod blend_digest;
+pub mod checkpoint;
 pub mod compact;
+pub mod eligibility;
 pub mod eval;
 pub mod handlers;
 pub mod shots;

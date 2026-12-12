@@ -25,37 +25,8 @@ pub fn root(tag: &str) -> PathBuf {
     dir
 }
 
-/// Whether `pid` has exited. Unix asks the kernel with signal 0; Windows opens the process and
-/// reads its exit code, which also works while the test's `Child` handle keeps it around.
 pub fn process_gone(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: signal 0 checks for the process without sending anything.
-        unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        // SAFETY: plain Win32 calls on a handle this function closes.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return true;
-            }
-            let mut code = STILL_ACTIVE as u32;
-            let read = GetExitCodeProcess(process, &mut code) != 0;
-            CloseHandle(process);
-            read && code != STILL_ACTIVE as u32
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true
-    }
+    ba_test_support::process_gone(pid)
 }
 
 /// Wait up to `timeout` for `done`, sleeping between checks. Returns false on timeout.

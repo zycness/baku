@@ -546,15 +546,19 @@ fn local_validation_never_starts_a_daemon() {
     let env_bin = runtime.path().join("does-not-exist").display().to_string();
 
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ba"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        command
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("BAKU_RUNTIME_DIR", runtime.path())
             .env("BAKU_DAEMON_BIN", &env_bin)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run ba")
+            .stdin(Stdio::null());
+        #[cfg(unix)]
+        command.env("PATH", "/usr/bin:/bin");
+        // Winsock locates its AF_UNIX provider through SystemRoot.
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        command.output().expect("run ba")
     };
 
     let bad_type = run(&["--session", "iso", "session.reset", "--samples", "nope"]);
@@ -718,9 +722,10 @@ fn typed_flags_json_stdin_and_rpc_errors() {
         "invalid params must not reach the daemon"
     );
 
+    let absent_socket = runtime.path().join("absent.sock");
     let absent = ba(
         runtime.path(),
-        &["--socket", "/tmp/ba-rs16-absent.sock", "session.ping"],
+        &["--socket", absent_socket.to_str().unwrap(), "session.ping"],
     );
     assert_eq!(absent.status.code(), Some(1));
     assert_eq!(error_code(&absent), "CONNECTION_ERROR");

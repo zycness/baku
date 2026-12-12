@@ -8,6 +8,8 @@
 //! - [`Store::wait`] blocks until an event wakes the role, by exactly five rules ([`wakes`]), and
 //!   returns those events with the cards of their tasks. `seen/<role>` holds the last event it
 //!   returned, so a role picks up where it left off (a fresh agent included).
+//! - [`Store::wait_cancellable`] is that wait plus a cancel check, for a caller whose own request
+//!   was cancelled: it consumes nothing and stops only the waiter, never a job.
 //!
 //! Nothing here starts work, rebuilds what is stale or sends a message: needs only wake.
 
@@ -28,6 +30,9 @@ pub const STATES: [&str; 6] = ["open", "doing", "blocked", "review", "done", "ca
 
 /// How many of a task's latest notes its card shows.
 const CARD_NOTES: usize = 8;
+
+/// How many job ends a role remembers having been woken by (`seen/<role>.jobs`).
+const DELIVERED_JOBS: usize = 64;
 
 /// One line of the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +511,46 @@ fn list_param(args: &Value, key: &str) -> Result<Option<Vec<String>>, CommandErr
     }
 }
 
+/// A `wait` job reference, `session:job_id`, both components validated: exactly one colon, a
+/// session id the supervisor accepts, and a job id as [`valid_job_id`] reads it.
+pub fn parse_job_ref(raw: &str) -> Result<(String, String), CommandError> {
+    let trimmed = raw.trim();
+    let bad = || {
+        invalid(format!("params.job: '{raw}' is not session:job_id"))
+            .with_hint("Name a job as <session>:<job_id>, e.g. shots:job-3f9a1c2d5b7e-000003.")
+    };
+    let Some((session, job_id)) = trimmed.split_once(':') else {
+        return Err(bad());
+    };
+    if session.is_empty() || job_id.contains(':') {
+        return Err(bad());
+    }
+    if crate::validate_session_id(session).is_err() {
+        return Err(bad().with_hint(
+            "The session part matches [A-Za-z0-9][A-Za-z0-9._-]{0,63}; session_list names the sessions.",
+        ));
+    }
+    if !valid_job_id(job_id) {
+        return Err(bad().with_hint("The job part is an id from job.list, e.g. job-000001."));
+    }
+    Ok((session.to_string(), job_id.to_string()))
+}
+
+/// Whether `job_id` is one `ba-daemon` issues: `job-`, then one or two `-`-separated runs of
+/// ASCII alphanumerics — `job-3f9a1c2d5b7e-000003` now, `job-000003` before. A colon is never
+/// part of an id: it separates the session in a `wait`'s `session:job`.
+pub fn valid_job_id(job_id: &str) -> bool {
+    let Some(rest) = job_id.strip_prefix("job-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 64
+        && rest.split('-').count() <= 2
+        && rest.split('-').all(|part| {
+            !part.is_empty() && part.len() <= 32 && part.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 /// `<root>/tasks`.
 pub struct Store {
     dir: PathBuf,
@@ -526,6 +571,11 @@ impl Store {
         // A role is any string: kept as a file name by its hex bytes.
         let name: String = role.bytes().map(|b| format!("{b:02x}")).collect();
         self.dir.join("seen").join(name)
+    }
+
+    fn seen_jobs_path(&self, role: &str) -> PathBuf {
+        let name: String = role.bytes().map(|b| format!("{b:02x}")).collect();
+        self.dir.join("seen").join(format!("{name}.jobs"))
     }
 
     /// The log's lock, held while an event is appended (or a cursor moved).
@@ -549,7 +599,11 @@ impl Store {
                 return Err(io_error("cannot lock", &path, error));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        crate::liveness::lock_range(&file, true, true)
+            .map(|_| ())
+            .map_err(|e| io_error("cannot lock", &path, e))?;
+        #[cfg(not(any(unix, windows)))]
         file.lock().map_err(|e| io_error("cannot lock", &path, e))?;
         Ok(file)
     }
@@ -584,8 +638,18 @@ impl Store {
         build: impl FnOnce(&State, u64) -> Result<What, CommandError>,
     ) -> Result<(Event, State), CommandError> {
         let _lock = self.lock()?;
+        self.append_locked(by, build)
+    }
+
+    /// [`Self::append`] with the log lock already held. `flock` waits even for this process's
+    /// second descriptor, so a caller that needs to read the log first holds the lock once.
+    fn append_locked(
+        &self,
+        by: &str,
+        build: impl FnOnce(&State, u64) -> Result<What, CommandError>,
+    ) -> Result<(Event, State), CommandError> {
         let (mut state, events) = self.state()?;
-        let seq = events.last().map_or(1, |e| e.seq + 1);
+        let seq = events.last().map_or(1, |event| event.seq + 1);
         let what = build(&state, seq)?;
         let event = Event {
             seq,
@@ -601,7 +665,7 @@ impl Store {
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .and_then(|mut file| file.write_all(line.as_bytes()))
             .map_err(|e| io_error("cannot write", &path, e))?;
         state.apply(&event);
         Ok((event, state))
@@ -783,12 +847,18 @@ impl Store {
         Ok(json!({"tasks": tasks, "artifacts": artifacts}))
     }
 
-    /// The events after `after` that wake `role`, plus a job event for `job` anywhere in the log.
+    /// The events that wake `role`: the job event of `job` (`session` and id, from
+    /// [`parse_job_ref`]) unless [`Self::delivered_jobs`] already returned it, plus every event
+    /// after the cursor that wakes the role by one of the five rules.
+    ///
+    /// The job rule scans the whole log, because a job can end before the role's cursor moved; the
+    /// delivered set keeps that from waking the role twice for the same terminal event.
     fn pending(
         &self,
         role: &str,
-        job: Option<&str>,
+        job: Option<(&str, &str)>,
         after: u64,
+        delivered: &[String],
     ) -> Result<(Vec<Event>, State, u64), CommandError> {
         let events = self.events()?;
         let mut state = State::default();
@@ -799,17 +869,55 @@ impl Store {
                     What::Job {
                         session, job_id, ..
                     },
-                    Some(want),
-                ) => *want == format!("{session}:{job_id}"),
+                    Some((want_session, want_job)),
+                ) => {
+                    let ended = format!("{session}:{job_id}");
+                    session.as_str() == want_session
+                        && job_id.as_str() == want_job
+                        && !delivered.contains(&ended)
+                }
                 _ => false,
             };
-            if job_match || (event.seq > after && state.wakes(event).iter().any(|r| r == role)) {
+            if job_match
+                || (event.seq > after
+                    && state
+                        .wakes(event)
+                        .iter()
+                        .any(|wakes| wakes.as_str() == role))
+            {
                 woke.push(event.clone());
             }
             state.apply(event);
         }
-        let last = events.last().map_or(after, |e| e.seq.max(after));
+        let last = events.last().map_or(after, |event| event.seq.max(after));
         Ok((woke, state, last))
+    }
+
+    /// Job ends (`session:job_id`) already returned to `role`, so the whole-log job scan does not
+    /// return one again.
+    fn delivered_jobs(&self, role: &str) -> Vec<String> {
+        std::fs::read_to_string(self.seen_jobs_path(role))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn mark_delivered_jobs(&self, role: &str, ended: &[String]) -> Result<(), CommandError> {
+        if ended.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut keys = self.delivered_jobs(role);
+        for key in ended {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        let excess = keys.len().saturating_sub(DELIVERED_JOBS);
+        keys.drain(0..excess);
+        let path = self.seen_jobs_path(role);
+        std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&path, keys.join("\n") + "\n"))
+            .map_err(|e| io_error("cannot write", &path, e))
     }
 
     fn seen(&self, role: &str) -> u64 {
@@ -826,39 +934,72 @@ impl Store {
     /// `wait`: block until an event wakes `as` (or `job` ends), then return those events and
     /// their tasks' cards. `tick` runs every [`WAIT_SLICE`] while it blocks (MCP progress).
     pub fn wait(&self, args: &Value, tick: &mut dyn FnMut()) -> Result<Value, CommandError> {
+        self.wait_cancellable(args, tick, &|| false)
+    }
+
+    /// [`Self::wait`] with an escape for a caller whose own request was cancelled: `cancelled`
+    /// is checked before every scan and after every slice.
+    ///
+    /// A cancelled wait returns `{"events": [], "tasks": [], "timed_out": false, "cancelled":
+    /// true}` and does **not** move the role's cursor, so the events it did not see stay pending
+    /// for the next call. Cancelling a waiter never cancels a job: the job keeps running and its
+    /// result stays readable with `job.wait`.
+    pub fn wait_cancellable(
+        &self,
+        args: &Value,
+        tick: &mut dyn FnMut(),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, CommandError> {
         let role = required(args, "as")?.to_string();
-        let job = str_param(args, "job").map(str::to_string);
-        if let Some(job) = &job
-            && !job.contains(':')
-        {
-            return Err(
-                invalid(format!("params.job: '{job}' is not session:job_id"))
-                    .with_hint("Name a job as <session>:<job_id>, e.g. shots:job-000003."),
-            );
-        }
+        let job = args
+            .get("job")
+            .map(|v| parse_job_ref(v.as_str().unwrap_or_default()))
+            .transpose()?;
         let deadline = args
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         let mut len = u64::MAX;
         loop {
+            if cancelled() {
+                return Ok(json!({
+                    "events": [],
+                    "tasks": [],
+                    "timed_out": false,
+                    "cancelled": true,
+                }));
+            }
             let now_len = self.log_len();
             if now_len != len {
                 len = now_len;
                 let after = self.seen(&role);
-                let (woke, state, last) = self.pending(&role, job.as_deref(), after)?;
+                let delivered = self.delivered_jobs(&role);
+                let want = job
+                    .as_ref()
+                    .map(|(session, job_id)| (session.as_str(), job_id.as_str()));
+                let (woke, state, last) = self.pending(&role, want, after, &delivered)?;
                 if !woke.is_empty() {
-                    self.mark_seen(&role, last)?;
                     let mut cards: Vec<u64> = Vec::new();
+                    let mut ended: Vec<String> = Vec::new();
                     for event in &woke {
-                        if let What::Add { task, .. }
-                        | What::Set { task, .. }
-                        | What::Note { task, .. } = &event.what
-                            && !cards.contains(task)
-                        {
-                            cards.push(*task);
+                        match &event.what {
+                            What::Add { task, .. }
+                            | What::Set { task, .. }
+                            | What::Note { task, .. } => {
+                                if !cards.contains(task) {
+                                    cards.push(*task);
+                                }
+                            }
+                            What::Job {
+                                session, job_id, ..
+                            } => {
+                                ended.push(format!("{session}:{job_id}"));
+                            }
+                            What::Put { .. } => {}
                         }
                     }
+                    self.mark_delivered_jobs(&role, &ended)?;
+                    self.mark_seen(&role, last)?;
                     return Ok(json!({
                         "events": woke.iter().map(event_view).collect::<Vec<_>>(),
                         "tasks": cards.iter().map(|id| state.card(*id)).collect::<Vec<_>>(),
@@ -886,15 +1027,37 @@ impl Store {
     }
 
     /// A background job of `session` ended in `state` (its daemon calls this).
+    ///
+    /// Idempotent: when the log already holds an event for that job id nothing is appended, so a
+    /// retried hook, a crash between the queue's terminal transition and this write, or an id read
+    /// back from an earlier boot wakes the task system exactly once. The first terminal outcome is
+    /// the job's outcome; a later one is not allowed to overwrite it.
     pub fn job_ended(&self, session: &str, job_id: &str, state: &str) -> Result<(), CommandError> {
-        self.append(&format!("session:{session}"), |_, _| {
-            Ok(What::Job {
-                session: session.to_string(),
-                job_id: job_id.to_string(),
-                state: state.to_string(),
-            })
-        })
-        .map(|_| ())
+        if crate::validate_session_id(session).is_err() {
+            return Err(invalid(format!("'{session}' is not a valid session id")));
+        }
+        if !valid_job_id(job_id) {
+            return Err(invalid(format!("'{job_id}' is not a job id")));
+        }
+        let _lock = self.lock()?;
+        let (_, events) = self.state()?;
+        let recorded = events.iter().any(|event| {
+            matches!(
+                &event.what,
+                What::Job { session: recorded_session, job_id: recorded_job, .. }
+                    if recorded_session.as_str() == session && recorded_job.as_str() == job_id
+            )
+        });
+        if recorded {
+            return Ok(());
+        }
+        let what = What::Job {
+            session: session.to_string(),
+            job_id: job_id.to_string(),
+            state: state.to_string(),
+        };
+        self.append_locked(&format!("session:{session}"), |_, _| Ok(what))
+            .map(|_| ())
     }
 }
 
@@ -1185,6 +1348,124 @@ mod tests {
         assert!(
             s.task(&json!({"as": "a", "op": "set", "id": "t1", "state": "finished"}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_wait_job_reference_needs_a_valid_session_and_job_id() {
+        let (s, _t) = store("jobref");
+        let error = |job: &str| {
+            s.wait(
+                &json!({"as": "blender", "job": job, "timeout_ms": 0}),
+                &mut || {},
+            )
+            .unwrap_err()
+        };
+        for bad in [
+            "",
+            "shots",
+            ":job-000001",
+            "shots:",
+            "shots:job-",
+            "shots:job-0001:2",
+            "bad session!:job-000001",
+            "shots:jobs-000001",
+            "shots:job-1 2",
+            "shots:job-1/job-2",
+        ] {
+            assert_eq!(error(bad).code, ErrorCode::ValidationError, "{bad}");
+        }
+        for good in ["shots:job-000001", "film7-shot04:job-3f9a1c2d5b7e-000003"] {
+            let out = s
+                .wait(
+                    &json!({"as": "blender", "job": good, "timeout_ms": 0}),
+                    &mut || {},
+                )
+                .unwrap();
+            assert_eq!(out["timed_out"], true, "{good}");
+        }
+        assert_eq!(
+            parse_job_ref(" shots:job-000001 ").unwrap(),
+            ("shots".to_string(), "job-000001".to_string())
+        );
+    }
+
+    #[test]
+    fn a_job_wake_is_returned_once_not_on_every_wait() {
+        let (s, _t) = store("jobonce");
+        s.job_ended("shots", "job-000001", "succeeded").unwrap();
+        assert_eq!(woken_for(&s, "blender", Some("shots:job-000001")), ["job"]);
+        assert!(
+            woken_for(&s, "blender", Some("shots:job-000001")).is_empty(),
+            "a terminal event is delivered once per role"
+        );
+        // Another role still hears it: the dedupe is per role.
+        assert_eq!(woken_for(&s, "edit", Some("shots:job-000001")), ["job"]);
+        // And a cursor that moved past it does not lose the wake: the job rule reads the whole log.
+        let (s2, _t2) = store("jobpast");
+        s2.job_ended("shots", "job-000001", "succeeded").unwrap();
+        task(
+            &s2,
+            json!({"as": "director", "op": "add", "title": "cards", "to": "ink"}),
+        );
+        assert_eq!(woken(&s2, "ink"), ["add"], "the cursor is past the job now");
+        assert_eq!(woken_for(&s2, "ink", Some("shots:job-000001")), ["job"]);
+        assert!(woken_for(&s2, "ink", Some("shots:job-000001")).is_empty());
+    }
+
+    #[test]
+    fn a_job_is_recorded_once_and_only_with_a_valid_id() {
+        let (s, t) = store("jobidem");
+        s.job_ended("shots", "job-000001", "failed").unwrap();
+        s.job_ended("shots", "job-000001", "succeeded").unwrap();
+        let log = std::fs::read_to_string(t.0.join("tasks").join("log.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("failed"), "the first outcome stands: {log}");
+        assert!(s.job_ended("shots", "job-000002", "succeeded").is_ok());
+        assert!(
+            s.job_ended("bad session", "job-000003", "succeeded")
+                .is_err()
+        );
+        assert!(s.job_ended("shots", "nope", "succeeded").is_err());
+        assert_eq!(woken_for(&s, "blender", Some("shots:job-000001")), ["job"]);
+    }
+
+    #[test]
+    fn a_cancelled_wait_returns_nothing_and_keeps_the_events_pending() {
+        let (s, _t) = store("cancelwait");
+        task(
+            &s,
+            json!({"as": "director", "op": "add", "title": "cards", "to": "ink"}),
+        );
+        let out = s
+            .wait_cancellable(&json!({"as": "ink", "timeout_ms": 0}), &mut || {}, &|| true)
+            .unwrap();
+        assert_eq!(out["cancelled"], true);
+        assert_eq!(out["timed_out"], false);
+        assert!(out["events"].as_array().unwrap().is_empty());
+        assert_eq!(woken(&s, "ink"), ["add"], "the event was not consumed");
+        // `wait` is the same call without a cancel check, so it never reports cancelled.
+        let out = s
+            .wait(&json!({"as": "ink", "timeout_ms": 0}), &mut || {})
+            .unwrap();
+        assert!(out.get("cancelled").is_none());
+        assert_eq!(out["timed_out"], true);
+    }
+
+    #[test]
+    fn a_blocked_wait_stops_when_it_is_cancelled() {
+        let (s, _t) = store("cancelblocked");
+        let started = Instant::now();
+        let out = s
+            .wait_cancellable(&json!({"as": "ink"}), &mut || {}, &|| {
+                started.elapsed() > WAIT_SLICE * 2
+            })
+            .unwrap();
+        assert_eq!(out["cancelled"], true);
+        assert!(
+            started.elapsed() < WAIT_SLICE * 25,
+            "it stopped on a slice, not at a timeout: {:?}",
+            started.elapsed()
         );
     }
 }

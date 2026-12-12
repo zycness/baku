@@ -205,6 +205,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         script_max_source_bytes: 2 << 20,
         script_module_paths: vec![dir.join("kit")],
         tasks: false,
+        ..BaConfig::default()
     };
     custom.save_to(&path).unwrap();
 

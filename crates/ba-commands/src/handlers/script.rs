@@ -3472,10 +3472,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         Ok(cx.string(&json))
     }
 
-    /// bpy.app.<name> = value (value as JSON).
+    /// bpy.app.<name> = value (value as JSON). A write that lands leaves process state a reopen
+    /// cannot restore, so it also pins this worker: eligibility must not park it afterwards.
     fn rna_app_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let (name, value) = (text_arg(cx, &args, 0)?, text_arg(cx, &args, 1)?);
         app::set(&name, &value).map_err(|e| cx.error(&e.message))?;
+        crate::eligibility::note_app_write();
         Ok(Val::undefined())
     }
 

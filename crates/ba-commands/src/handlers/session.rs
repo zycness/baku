@@ -1,5 +1,6 @@
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
+use ba_spec::ResetSpec;
 use blender_sys::{BA_ERR_NOT_FOUND, ShimError};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -232,30 +233,17 @@ fn build_info() -> Value {
 }
 
 fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let w = params.get("width").and_then(|v| v.as_i64()).unwrap_or(1920) as i32;
-    let h = params
-        .get("height")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1080) as i32;
-    let samples = params.get("samples").and_then(|v| v.as_i64()).unwrap_or(16) as i32;
-    let fps = params.get("fps").and_then(|v| v.as_i64()).unwrap_or(24) as i32;
+    // The same ResetSpec the pending-reset path describes, so a reset reply does not
+    // depend on whether a daemon produced it.
+    let reset = ResetSpec::from_params(params);
     ctx.engine
-        .file_reset(w, h, samples, fps)
+        .file_reset(reset.width, reset.height, reset.samples, reset.fps)
         .map_err(map_shim_err)?;
-    if params
-        .get("clear_snapshots")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if reset.clear_snapshots {
         ctx.state.clear_snapshots();
     }
     ctx.state.dirty = false;
-    Ok(json!({
-        "object_count": 0,
-        "engine": "BLENDER_EEVEE",
-        "resolution": [w, h, 100],
-        "fps": fps,
-    }))
+    Ok(reset.result())
 }
 
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

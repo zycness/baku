@@ -5,3 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 description = "Test support for Baku's tests and tear: machine observations no production code needs"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }

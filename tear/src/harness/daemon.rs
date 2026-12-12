@@ -134,20 +134,7 @@ pub fn bin_tool(name: &str) -> Result<PathBuf, Failure> {
 /// Whether process `pid` exists. On Unix a signal 0 checks it; on Windows a process whose handle
 /// can be opened and has not signalled is still running.
 pub fn process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(2) with signal 0 only checks for the process.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(windows)]
-    {
-        win::alive(pid)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        false
-    }
+    !ba_test_support::process_gone(pid)
 }
 
 /// Whether the endpoint is there now: its socket file exists (Unix and Windows AF_UNIX both create
@@ -160,36 +147,6 @@ pub fn endpoint_present(endpoint: &Path) -> bool {
     #[cfg(not(unix))]
     {
         endpoint.exists() || ba_protocol::transport::probe(endpoint)
-    }
-}
-
-#[cfg(windows)]
-mod win {
-    use std::ffi::c_void;
-
-    type Handle = *mut c_void;
-
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
-        fn CloseHandle(handle: Handle) -> i32;
-    }
-
-    pub fn alive(pid: u32) -> bool {
-        // SAFETY: a plain Win32 lookup of a process handle; it is closed below.
-        unsafe {
-            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let state = WaitForSingleObject(handle, 0);
-            CloseHandle(handle);
-            state == WAIT_TIMEOUT
-        }
     }
 }
 

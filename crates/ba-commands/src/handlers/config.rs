@@ -19,17 +19,15 @@
 //! overrides (`BAKU_*`) win over the file and are listed by `config.get`.
 
 use crate::{CommandContext, HandlerRegistry};
-use ba_protocol::platform::{OwnerOnly, replace_file};
+use ba_protocol::platform::OwnerOnly;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every key accepted by `config.set`.
 pub const KEYS: &[&str] = &[
@@ -50,6 +48,11 @@ pub const KEYS: &[&str] = &[
     "script_module_paths",
     "tasks",
 ];
+
+/// Host policy keys: machine-wide limits read only from the host config file. `config.set`
+/// rejects them (persistent or not), so no session can raise a shared limit; they are not
+/// session overrides and no environment variable sets them.
+pub const HOST_KEYS: &[&str] = ba_protocol::config::HOST_POLICY_KEYS;
 
 /// Environment variable -> config key overrides, applied on top of the file.
 pub const ENV_KEYS: &[(&str, &str)] = &[
@@ -72,9 +75,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BAKU_SCRIPT_MODULE_PATHS", "script_module_paths"),
     ("BAKU_TASKS", "tasks"),
 ];
-
-/// Upper bound for config.shader_cache_size (64 GiB).
-const MAX_SHADER_CACHE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
 
 static PATH_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -136,13 +136,25 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
             if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
                 unknown_keys = map
                     .keys()
-                    .filter(|key| !KEYS.contains(&key.as_str()))
+                    .filter(|key| {
+                        !KEYS.contains(&key.as_str()) && !HOST_KEYS.contains(&key.as_str())
+                    })
                     .cloned()
                     .collect();
             }
             if !text.trim().is_empty() {
                 match serde_json::from_str::<BaConfig>(&text) {
-                    Ok(parsed) => cfg = parsed,
+                    // Host policy is fail-closed: an unacceptable value is reported and its
+                    // defaults (3 residents, 4 GiB, 24 h) apply, never an unrestricted one.
+                    Ok(mut parsed) => match parsed.validate_host_policy() {
+                        Ok(()) => cfg = parsed,
+                        Err(reason) => {
+                            parse_error =
+                                Some(format!("host policy: {reason}; host policy defaults apply"));
+                            parsed.reset_host_policy();
+                            cfg = parsed;
+                        }
+                    },
                     Err(e) => parse_error = Some(e.to_string()),
                 }
             }
@@ -320,7 +332,12 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
         }
         "shader_cache_size" => {
-            cfg.shader_cache_size = as_number(key, value, 0, MAX_SHADER_CACHE_SIZE)?
+            cfg.shader_cache_size = as_number(
+                key,
+                value,
+                0,
+                ba_protocol::config::SHADER_CACHE_SIZE_CEILING,
+            )?
         }
         "gpu_slots" => cfg.gpu_slots = as_number(key, value, 0, 64)? as usize,
         "gpu_min_free_mib" => cfg.gpu_min_free_mib = as_number(key, value, 0, 1_048_576)?,
@@ -386,6 +403,15 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
         }
     }
     for key in updates.keys() {
+        if HOST_KEYS.contains(&key.as_str()) {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("config.{} is host policy and read-only to sessions", key),
+            )
+            .with_hint(
+                "Set max_gpu_sessions, max_parked_bytes and parked_ttl_secs in the host config file (config.json) on the machine that owns the GPU; a session cannot raise a machine-wide limit. persist does not change that.",
+            ));
+        }
         if !KEYS.contains(&key.as_str()) {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
@@ -398,12 +424,12 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
     Ok(updates)
 }
 
-/// Write `cfg` to `path` atomically (0600, same-directory temp file + rename), replacing the
-/// whole file. Daemons persist through [`persist_config`], which merges only changed keys.
+/// Write `cfg` to `path` through the durable atomic write, replacing the whole file.
+/// Daemons persist through [`persist_config`], which merges only changed keys.
 pub fn persist_config_to(path: &Path, cfg: &BaConfig) -> Result<u64, String> {
     let mut text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     text.push('\n');
-    write_atomic(path, &text)
+    write_config(path, &text)
 }
 
 /// Merge the live values of the `set` keys into the config file at `path` and drop the
@@ -457,7 +483,7 @@ pub fn persist_keys_to(
     }
     let mut text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
     text.push('\n');
-    write_atomic(path, &text)
+    write_config(path, &text)
 }
 
 fn ensure_parent(path: &Path) -> Result<(), String> {
@@ -484,36 +510,11 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!(".{}.{}", file_name, suffix))
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<u64, String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Replace `path` with `text` through the supervisor's durable atomic write: a same-directory
+/// temp file created 0600, fsynced, renamed over the target and the directory fsynced.
+fn write_config(path: &Path, text: &str) -> Result<u64, String> {
     ensure_parent(path)?;
-    let tmp = sibling(
-        path,
-        &format!(
-            "tmp.{}.{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ),
-    );
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .owner_only()
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-    }
-    replace_file(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    ba_supervisor::durable::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(text.len() as u64)
 }
 
@@ -615,6 +616,11 @@ struct Live {
 
 static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
 
+/// Overrides restored before live config started (before the actor): [`live_start`] applies
+/// them, explicit start overrides winning.
+static PENDING_OVERRIDES: std::sync::Mutex<Option<BTreeMap<String, Value>>> =
+    std::sync::Mutex::new(None);
+
 /// What a daemon logs about a loaded config file: an unreadable file (defaults apply) or keys it
 /// ignores.
 pub fn status_warnings(status: &ConfigStatus) -> Vec<String> {
@@ -648,6 +654,18 @@ fn compose(overrides: &BTreeMap<String, Value>) -> (BaConfig, ConfigStatus) {
 pub fn live_start(overrides: BTreeMap<String, Value>) -> (BaConfig, ConfigStatus) {
     let path = config_path();
     let file = stamp(&path);
+    let mut overrides = overrides;
+    if let Some(pending) = PENDING_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        for (key, value) in pending {
+            overrides.entry(key).or_insert(value);
+        }
+    }
+    // Host policy can never arrive as a session-only override.
+    overrides.retain(|key, _| !HOST_KEYS.contains(&key.as_str()));
     let (config, status) = compose(&overrides);
     *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
         stamp: file,
@@ -683,6 +701,9 @@ fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfi
         return;
     };
     for (key, value) in updates {
+        if HOST_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         if persisted {
             live.overrides.remove(key);
         } else {
@@ -692,6 +713,49 @@ fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfi
     live.config = config.clone();
     // A persisted write changed the file: take its stamp now, so it is not re-read as news.
     live.stamp = stamp(&config_path());
+}
+
+/// The session-only overrides this daemon holds (config.set without persist), for a caller
+/// that saves them before rebuilding live config for the actor and restores them afterwards.
+pub fn session_overrides() -> BTreeMap<String, Value> {
+    let guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(live) => live.overrides.clone(),
+        None => PENDING_OVERRIDES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default(),
+    }
+}
+
+/// Put back the overrides saved by [`session_overrides`]: before the actor they are applied by
+/// the next [`live_start`]; after it the live config is recomposed at once (the current host
+/// file applies again underneath). Host policy keys are never restored as session overrides;
+/// an unknown or invalid session key is an error. Parked-worker restore calls this before actor
+/// startup so the session keeps its own settings.
+pub fn restore_session_overrides(mut overrides: BTreeMap<String, Value>) -> Result<(), String> {
+    overrides.retain(|key, _| !HOST_KEYS.contains(&key.as_str()));
+    for (key, value) in &overrides {
+        if !KEYS.contains(&key.as_str()) {
+            return Err(format!("not a session config key: {key}"));
+        }
+        apply_update(&mut BaConfig::default(), key, value).map_err(|e| e.message)?;
+    }
+    let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(live) = guard.as_mut() else {
+        *PENDING_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()) = Some(overrides);
+        return Ok(());
+    };
+    let (config, status) = compose(&overrides);
+    for line in status_warnings(&status) {
+        eprintln!("[ba-daemon] {line}");
+    }
+    live.overrides = overrides;
+    live.config = config;
+    live.stamp = stamp(&config_path());
+    live.generation += 1;
+    Ok(())
 }
 
 fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
@@ -713,6 +777,7 @@ pub fn get_result(config: &BaConfig) -> Value {
         "env_overrides": status.env_overrides,
         "file_config": status.file_config.as_ref().map(|c| json!(c)).unwrap_or(Value::Null),
         "keys": KEYS,
+        "host_keys": HOST_KEYS,
         "hint": "Change values with config.set; idle_shutdown_secs = 0 disables idle shutdown.",
     })
 }
@@ -824,22 +889,34 @@ mod tests {
     /// other config test passes its path to `load_config_from` and stays off
     /// the shared state entirely. Drop restores the previous value (also when
     /// the test panics).
-    struct ConfigPathOverride(Option<PathBuf>);
+    struct ConfigPathOverride {
+        previous: Option<PathBuf>,
+        // Serializes tests that use the one process-global override.
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static PATH_OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl ConfigPathOverride {
         fn set(path: Option<PathBuf>) -> Self {
+            let guard = PATH_OVERRIDE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let previous = PATH_OVERRIDE
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             set_config_path_override(path);
-            Self(previous)
+            Self {
+                previous,
+                _guard: guard,
+            }
         }
     }
 
     impl Drop for ConfigPathOverride {
         fn drop(&mut self) {
-            set_config_path_override(self.0.take());
+            set_config_path_override(self.previous.take());
         }
     }
 
@@ -1170,6 +1247,103 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_policy_defaults_come_from_the_file_only() {
+        let cfg = BaConfig::default();
+        assert_eq!(cfg.max_gpu_sessions, 3);
+        assert_eq!(cfg.max_parked_bytes, 4 << 30);
+        assert_eq!(cfg.parked_ttl_secs, 86_400);
+
+        let dir = temp_dir("host-policy");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{"max_gpu_sessions": 5, "max_parked_bytes": 2147483648, "parked_ttl_secs": 3600}"#,
+        )
+        .unwrap();
+        let (cfg, status) = load_config_from(path.clone());
+        assert!(status.parse_error.is_none(), "{status:?}");
+        assert!(status.unknown_keys.is_empty(), "{status:?}");
+        assert_eq!(
+            (
+                cfg.max_gpu_sessions,
+                cfg.max_parked_bytes,
+                cfg.parked_ttl_secs
+            ),
+            (5, 2 << 30, 3_600)
+        );
+
+        // No session override, with or without persist: config.set rejects the key.
+        let err = parse_updates(&json!({"max_gpu_sessions": 9})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert!(err.message.contains("host policy"), "{}", err.message);
+        assert!(
+            err.fix_hint
+                .unwrap_or_default()
+                .contains("host config file")
+        );
+        assert!(parse_updates(&json!({"max_parked_bytes": 1})).is_err());
+        assert!(parse_updates(&json!({"parked_ttl_secs": 1, "persist": true})).is_err());
+
+        // Fail closed: 0 residents is invalid, so host policy defaults and the rest applies.
+        fs::write(&path, r#"{"max_gpu_sessions": 0, "gpu_slots": 5}"#).unwrap();
+        let (cfg, status) = load_config_from(path.clone());
+        assert_eq!(cfg.max_gpu_sessions, 3);
+        assert_eq!(cfg.gpu_slots, 5);
+        assert!(
+            status
+                .parse_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("max_gpu_sessions"),
+            "{status:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_overrides_are_saved_restored_and_never_host_policy() {
+        // LIVE is process-global. Exercise daemon startup in an isolated
+        // process so parallel GPU admission tests keep their own settings.
+        if std::env::var_os("BAKU_OVERRIDE_TEST").is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .env("BAKU_OVERRIDE_TEST","1").args(["--exact","handlers::config::tests::session_overrides_are_saved_restored_and_never_host_policy"]).status().unwrap().success());
+            return;
+        }
+        let dir = temp_dir("live-overrides");
+        let _global = ConfigPathOverride::set(Some(dir.join("config.json")));
+
+        let mut seeded = BTreeMap::new();
+        seeded.insert("log_level".to_string(), json!("debug"));
+        seeded.insert("max_gpu_sessions".to_string(), json!(9));
+        let (cfg, _) = live_start(seeded);
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(
+            cfg.max_gpu_sessions, 3,
+            "host policy ignores a session override"
+        );
+
+        let saved = session_overrides();
+        assert_eq!(
+            saved.len(),
+            1,
+            "host keys are not session overrides: {saved:?}"
+        );
+        assert_eq!(saved["log_level"], json!("debug"));
+        restore_session_overrides(saved).unwrap();
+        assert_eq!(live_config().unwrap().1.log_level, "debug");
+
+        // A saved map from an older build cannot smuggle host policy back in.
+        restore_session_overrides(BTreeMap::from([("max_gpu_sessions".to_string(), json!(9))]))
+            .unwrap();
+        assert!(session_overrides().is_empty());
+        assert_eq!(live_config().unwrap().1.max_gpu_sessions, 3);
+        assert!(
+            restore_session_overrides(BTreeMap::from([("bogus".to_string(), json!(1))])).is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

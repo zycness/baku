@@ -12,11 +12,18 @@ use std::path::Path;
 
 /// (command, param, why the handler's code does not name it).
 /// Job options (background, job_name), which every spec lists, are the daemon's.
-const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[(
-    "job.wait",
-    "stream_progress",
-    "ba-daemon streams the job's progress frames before the handler's result",
-)];
+const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
+    (
+        "session.reset",
+        "clear_snapshots",
+        "ba_spec::ResetSpec parses the reset for both the daemon and pending sessions",
+    ),
+    (
+        "job.wait",
+        "stream_progress",
+        "ba-daemon streams the job's progress frames before the handler's result",
+    ),
+];
 
 /// String literals and identifiers (called or passed by name) of one function body or
 /// registered expression.

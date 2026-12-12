@@ -74,8 +74,8 @@ pub fn response_id(object: &serde_json::Map<String, Value>) -> Value {
     }
 }
 
-/// Validate an MCP request id: strings and numbers are accepted, null and
+/// Validate an MCP request id: strings and integers are accepted, null and
 /// composite values are not.
 pub fn valid_request_id(value: &Value) -> bool {
-    matches!(value, Value::String(_) | Value::Number(_))
+    value.is_string() || value.is_i64() || value.is_u64()
 }

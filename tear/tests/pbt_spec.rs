@@ -406,7 +406,8 @@ impl Daemon {
     fn get() -> &'static Daemon {
         static DAEMON: OnceLock<Daemon> = OnceLock::new();
         DAEMON.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("teartest-pbtspec-{}", std::process::id()));
+            let dir = ba_protocol::transport::test_root()
+                .join(format!("teartest-pbtspec-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("daemon temp dir");
             let socket = dir.join("daemon.sock");

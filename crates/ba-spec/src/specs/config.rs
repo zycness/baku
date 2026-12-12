@@ -1,7 +1,13 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
+use ba_protocol::config::{
+    CYCLES_DEVICES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS, DEFAULT_MAX_PARKED_BYTES,
+    DEFAULT_PARKED_TTL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE,
+    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+    SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
+};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 16] = [
+const CONFIG_KEYS: [&str; 19] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -18,7 +24,20 @@ const CONFIG_KEYS: [&str; 16] = [
     "script_max_source_bytes",
     "script_module_paths",
     "tasks",
+    "max_gpu_sessions",
+    "max_parked_bytes",
+    "parked_ttl_secs",
 ];
+
+/// Keys config.set accepts. Host policy keys are read from the host config file only: a
+/// session may not override a machine-wide limit.
+fn session_keys() -> Vec<&'static str> {
+    CONFIG_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !HOST_POLICY_KEYS.contains(key))
+        .collect()
+}
 
 fn config_properties() -> Value {
     json!({
@@ -34,7 +53,7 @@ fn config_properties() -> Value {
         },
         "cycles_device": {
             "type": "string",
-            "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
+            "enum": CYCLES_DEVICES,
             "default": "AUTO", "description": "Cycles compute device type, resolved at session start and reported as session.info gpu.cycles_device. AUTO picks the first backend with a usable device in the order OPTIX, CUDA, HIP, ONEAPI, METAL, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, ONEAPI Intel, METAL Apple silicon. Which device a render uses is scene.cycles.device."
         },
         "cache_dir": {
@@ -52,7 +71,7 @@ fn config_properties() -> Value {
             "type": "integer",
             "minimum": 0,
             "maximum": 604800,
-            "description": "Time without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown."
+            "description": "Time without requests (pings and status reads are not requests) after which an idle GPU resident parks its scene and stops, giving up its GPU slot and VRAM; a GPU-free worker, or a refused or unavailable park (max_parked_bytes 0 or full, state that cannot be parked), shuts down instead. 0 disables both."
         },
         "log_level": {
             "type": "string",
@@ -62,15 +81,15 @@ fn config_properties() -> Value {
         "shader_cache_size": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 68719476736u64,
-            "default": 4294967296u64,
+            "maximum": SHADER_CACHE_SIZE_CEILING,
+            "default": DEFAULT_SHADER_CACHE_SIZE,
             "description": "Bound in bytes for everything in the shader cache (cache_dir). NVIDIA's driver gets half (__GL_SHADER_DISK_CACHE_SIZE, set by every daemon where an NVIDIA driver is present); a daemon starting or stopping drops Blender's least recently used SPIR-V entries until the whole cache fits. 0 keeps no shader cache."
         },
         "gpu_slots": {
             "type": "integer",
             "minimum": 0,
             "maximum": 64,
-            "default": 2,
+            "default": DEFAULT_GPU_SLOTS,
             "description": "Cap on concurrent GPU renders, machine-wide across every process with the same gpu_slot_prefix. A GPU session holds a slot only while a command renders; beyond the cap renders wait in one fair queue (first come first served within a gpu_priority; no deadline: until admitted or cancelled by job.cancel or the client disconnecting), report their place as gpu_queue, and get gpu_wait_ms. 0 turns admission off. Env BAKU_GPU_SLOTS."
         },
         "gpu_min_free_mib": {
@@ -104,8 +123,8 @@ fn config_properties() -> Value {
         "script_max_source_bytes": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 1073741824,
-            "default": 67108864,
+            "maximum": SCRIPT_MAX_SOURCE_BYTES_CEILING,
+            "default": DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             "description": "Cap on a script.run program's UTF-8 source and on each module file it imports. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
         },
         "script_module_paths": {
@@ -113,6 +132,27 @@ fn config_properties() -> Value {
             "items": {"type": "string"},
             "default": [],
             "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BAKU_SCRIPT_MODULE_PATHS (';' on Windows, ':' on Unix)."
+        },
+        "max_gpu_sessions": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_GPU_SESSIONS_CEILING,
+            "default": DEFAULT_MAX_GPU_SESSIONS,
+            "description": "At most this many GPU-capable workers resident machine-wide, across runtime roots; parked sessions hold none. When full, the oldest idle resident is parked first; a busy host queues or returns SESSION_CAPACITY."
+        },
+        "max_parked_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": MAX_PARKED_BYTES_CEILING,
+            "default": DEFAULT_MAX_PARKED_BYTES,
+            "description": "Disk budget in bytes for parked scenes, snapshots and job results. Oldest replaceable copies expire first. 0 disables parking."
+        },
+        "parked_ttl_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": PARKED_TTL_SECS_CEILING,
+            "default": DEFAULT_PARKED_TTL_SECS,
+            "description": "On each park, expire older checkpoints after this many seconds, including unsaved edits. 0 disables expiry. User saves are never deleted."
         }
     })
 }
@@ -132,7 +172,7 @@ fn config_object() -> Value {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    let key_enum: Vec<Value> = CONFIG_KEYS
+    let key_enum: Vec<Value> = session_keys()
         .iter()
         .map(|key| Value::String((*key).to_string()))
         .collect();
@@ -142,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "config.get".into(),
             category: "config".into(),
             summary: "Returns the effective daemon configuration and the defaults. → session.info: session state.".into(),
-            description: "Use config.set to change a value.".into(),
+            description: "Use config.set for session values. max_gpu_sessions, max_parked_bytes and parked_ttl_secs are host policy: edit the host config file.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
@@ -166,7 +206,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "config.set".into(),
             category: "config".into(),
             summary: "Sets configuration: for this session only, or with persist in the config file every running and new daemon uses. → script.run: the scene's render settings.".into(),
-            description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.".into(),
+            description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.\nHost policy keys are read only from the host config file and rejected here.".into(),
             side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/baku/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: {
@@ -174,6 +214,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     Value::Object(map) => map,
                     _ => unreachable!(),
                 };
+                for key in HOST_POLICY_KEYS {
+                    props.remove(*key);
+                }
                 props.insert(
                     "persist".into(),
                     json!({"type": "boolean", "default": false, "description": "Merge the keys set here into the user config file, keeping its other keys: every running and new daemon on this machine uses them (keys a session set without persist stay its own)."}),

@@ -17,12 +17,19 @@
 //! `daemon.selftest` exists only as a GPU-free job-pipeline exercise (diagnostics
 //! and tests): it sleeps in small steps, publishes progress and honours cancel,
 //! exactly like a render would, without touching Blender or the GPU.
+//!
+//! Ids are `job-<incarnation>-<sequence>`: opaque, colon-free and unique to this daemon process,
+//! so a `job.wait` or a `job.cancel` cannot match a job of an earlier boot. Reads stay plain
+//! record lookups, so the old `job-<sequence>` ids still read; an id of another boot is
+//! `NOT_FOUND`, and a malformed one says what an id looks like.
 
 use ba_commands::handlers::jobs as cmd_jobs;
 use ba_protocol::error::ErrorBody;
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
+use ba_supervisor::tasks::valid_job_id;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -30,6 +37,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many progress events are retained per job for `job.wait` backlog replay.
 const MAX_EVENTS_PER_JOB: usize = 2048;
+
+/// Durable job-history format tag; bump only for an incompatible record shape.
+const HISTORY_FORMAT: &str = "ba-jobs/1";
+/// Manifest key a logical record may embed a [`JobQueue::checkpoint`] under.
+const HISTORY_KEY: &str = "job_history";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
@@ -111,6 +123,9 @@ pub struct JobRecord {
     pub state: JobState,
     pub params: Value,
     pub kind: JobKind,
+    /// [`JobKind::label`] at submission. Restored history records keep it because their inert
+    /// [`JobKind`] is not executable and carries no label of its own.
+    kind_label: &'static str,
     pub created_at: f64,
     pub started_at: Option<f64>,
     pub finished_at: Option<f64>,
@@ -129,6 +144,136 @@ pub struct JobRecord {
 impl JobRecord {
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
+    }
+}
+
+/// One terminal job as persisted in a park checkpoint. The executing [`JobKind`] (an admitted
+/// command) is not replayable, so only its display label and outcome are kept: a restored record
+/// is history, never work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedJob {
+    id: String,
+    seq: u64,
+    name: String,
+    cmd: String,
+    /// Display label (`command` / `selftest`), see [`JobKind::label`].
+    kind: String,
+    session_id: String,
+    state: String,
+    #[serde(default)]
+    params: Value,
+    created_at: f64,
+    #[serde(default)]
+    started_at: Option<f64>,
+    #[serde(default)]
+    finished_at: Option<f64>,
+    #[serde(default)]
+    progress: f32,
+    #[serde(default)]
+    frames_done: i32,
+    #[serde(default)]
+    total_frames: i32,
+    #[serde(default)]
+    last_frame: i32,
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    cancel_requested: bool,
+    #[serde(default)]
+    total_ms: Option<f64>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<ErrorBody>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<ProgressEvent>,
+}
+
+impl SavedJob {
+    fn of(job: &JobRecord) -> Self {
+        Self {
+            id: job.id.clone(),
+            seq: job.seq,
+            name: job.name.clone(),
+            cmd: job.cmd.clone(),
+            kind: job.kind_label.to_string(),
+            session_id: job.session_id.clone(),
+            state: job.state.as_str().to_string(),
+            params: job.params.clone(),
+            created_at: job.created_at,
+            started_at: job.started_at,
+            finished_at: job.finished_at,
+            progress: job.progress,
+            frames_done: job.frames_done,
+            total_frames: job.total_frames,
+            last_frame: job.last_frame,
+            stage: job.stage.clone(),
+            cancel_requested: job.cancel_requested,
+            total_ms: job.total_ms,
+            result: job.result.clone(),
+            error: job.error.clone(),
+            events: job.events.clone(),
+        }
+    }
+
+    /// Validate and rebuild an inert history record. Active states are rejected: a checkpoint
+    /// that claimed in-flight work would lose it, so parking never happens with one.
+    fn into_record(self) -> Result<JobRecord, String> {
+        let id = self.id;
+        if id.trim().is_empty() {
+            return Err("job history: a job has no id".to_string());
+        }
+        let state = JobState::parse(&self.state)
+            .ok_or_else(|| format!("job history: job '{id}' has unknown state '{}'", self.state))?;
+        if !state.is_terminal() {
+            return Err(format!(
+                "job history: job '{id}' is {}; a park checkpoint may only hold terminal jobs",
+                state.as_str()
+            ));
+        }
+        let kind_label = match self.kind.as_str() {
+            "command" => "command",
+            "selftest" => "selftest",
+            other => {
+                return Err(format!(
+                    "job history: job '{id}' has unknown kind '{other}'"
+                ));
+            }
+        };
+        if self.cmd.trim().is_empty() {
+            return Err(format!("job history: job '{id}' has no command"));
+        }
+        let mut events = self.events;
+        if events.len() > MAX_EVENTS_PER_JOB {
+            events.drain(0..events.len() - MAX_EVENTS_PER_JOB);
+        }
+        Ok(JobRecord {
+            id,
+            seq: self.seq,
+            name: self.name,
+            cmd: self.cmd,
+            session_id: self.session_id,
+            state,
+            params: self.params,
+            kind: JobKind::SelfTest {
+                steps: 0,
+                step_ms: 0,
+            },
+            kind_label,
+            created_at: self.created_at,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            progress: self.progress,
+            frames_done: self.frames_done,
+            total_frames: self.total_frames,
+            last_frame: self.last_frame,
+            stage: self.stage,
+            cancel_requested: self.cancel_requested,
+            total_ms: self.total_ms,
+            result: self.result,
+            error: self.error,
+            events,
+        })
     }
 }
 
@@ -157,6 +302,9 @@ struct Inner {
     order: Vec<String>,
     /// Queued job ids in submission order.
     pending: VecDeque<String>,
+    /// This boot's id prefix, see [`incarnation`].
+    incarnation: String,
+    /// Per-boot sequence; it never restarts.
     next_id: u64,
     next_seq: u64,
     cancel_flags: BTreeMap<String, Arc<AtomicBool>>,
@@ -186,18 +334,47 @@ fn round3(value: f64) -> f64 {
 }
 
 fn not_found(job_id: &str) -> CommandError {
-    CommandError::new(ErrorCode::NotFound, format!("Unknown job '{}'", job_id))
-        .with_hint("Call job.list to see queued, running and finished jobs.")
-        .with_details(json!({ "job_id": job_id }))
+    let error = CommandError::new(ErrorCode::NotFound, format!("Unknown job '{}'", job_id))
+        .with_details(json!({ "job_id": job_id }));
+    if valid_job_id(job_id) {
+        // Well formed, so it is another daemon's: ids are unique per boot, never reused.
+        error.with_hint(
+            "Call job.list to see this session's jobs; ids are unique to the daemon that issued them.",
+        )
+    } else {
+        error.with_hint(
+            "A job id looks like job-3f9a1c2d5b7e-000003; job.list shows this session's ids.",
+        )
+    }
+}
+
+/// Salt the counter independently for each queue, including after a restart.
+fn incarnation() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    format!(
+        "{:016x}",
+        RandomState::new().hash_one(std::time::SystemTime::now())
+    )
+}
+
+/// The stage of a terminal [`ProgressEvent`]; `finish` and a queued `cancel` each write theirs once.
+fn is_terminal_stage(stage: &str) -> bool {
+    matches!(stage, "succeeded" | "failed" | "cancelled")
 }
 
 impl JobQueue {
     pub fn new(cap: usize) -> Self {
+        Self::with_incarnation(cap, incarnation())
+    }
+
+    /// [`Self::new`] with a chosen incarnation (tests read exact ids).
+    fn with_incarnation(cap: usize, incarnation: String) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 jobs: BTreeMap::new(),
                 order: Vec::new(),
                 pending: VecDeque::new(),
+                incarnation,
                 next_id: 0,
                 next_seq: 0,
                 cancel_flags: BTreeMap::new(),
@@ -219,7 +396,7 @@ impl JobQueue {
         let mut g = self.lock();
         g.next_id += 1;
         g.next_seq += 1;
-        let id = format!("job-{:06}", g.next_id);
+        let id = format!("job-{}-{:06}", g.incarnation, g.next_id);
         let seq = g.next_seq;
         let record = JobRecord {
             id: id.clone(),
@@ -229,6 +406,7 @@ impl JobQueue {
             session_id: job.session_id,
             state: JobState::Queued,
             params: job.params,
+            kind_label: job.kind.label(),
             kind: job.kind,
             created_at: now_secs(),
             started_at: None,
@@ -266,6 +444,11 @@ impl JobQueue {
 
     fn push_locked(g: &mut Inner, event: &ProgressEvent) {
         if let Some(job) = g.jobs.get_mut(&event.job_id) {
+            // A job has exactly one terminal event. A frame that arrives after it (a render
+            // callback racing the actor's outcome) is dropped, never reopening a finished job.
+            if job.state.is_terminal() && !is_terminal_stage(&event.stage) {
+                return;
+            }
             job.progress = event.progress.clamp(0.0, 1.0);
             job.frames_done = event.frames_done;
             if event.total_frames > 0 {
@@ -425,6 +608,8 @@ impl JobQueue {
         let _ = self.on_end.set(hook);
     }
 
+    /// Call the end hook once per job: [`JobQueue::finish`] and a queued [`JobQueue::cancel`] are
+    /// the only terminal transitions, and each is a no-op on a job that is already terminal.
     fn ended(&self, job_id: &str, state: &str) {
         if let Some(hook) = self.on_end.get() {
             hook(job_id, state);
@@ -654,6 +839,127 @@ impl JobQueue {
             g.cancel_flags.remove(&id);
         }
     }
+
+    // ---- Durable terminal history for park/restore (#142) ----
+
+    /// True when nothing is queued or running, so the session may be parked and its history
+    /// checkpointed. Active jobs pin the session: a checkpoint cannot promise work it might lose.
+    pub fn can_park(&self) -> bool {
+        !self
+            .lock()
+            .jobs
+            .values()
+            .any(|job| !job.state.is_terminal())
+    }
+
+    /// Journal terminal records, results and the full event history (the same tail `job.wait`
+    /// replays while the worker is live), for a park checkpoint. Fails while any job is queued or
+    /// running.
+    pub fn checkpoint(&self) -> Result<Value, String> {
+        let g = self.lock();
+        if let Some(job) = g.jobs.values().find(|job| !job.state.is_terminal()) {
+            return Err(format!(
+                "job history: '{}' ({}) is {}; a session with active work cannot be parked",
+                job.id,
+                job.cmd,
+                job.state.as_str()
+            ));
+        }
+        let mut jobs = Vec::with_capacity(g.jobs.len());
+        let mut views = Vec::with_capacity(g.jobs.len());
+        for id in &g.order {
+            let Some(job) = g.jobs.get(id) else { continue };
+            views.push(job_view(job, true, None));
+            jobs.push(SavedJob::of(job));
+        }
+        let session = g
+            .order
+            .last()
+            .and_then(|id| g.jobs.get(id))
+            .map(|job| job.session_id.clone())
+            .unwrap_or_default();
+        let (next_id, next_seq) = (g.next_id, g.next_seq);
+        drop(g);
+        Ok(json!({
+            "format": HISTORY_FORMAT,
+            "saved_at": round3(now_secs()),
+            "session": session,
+            "next_id": next_id,
+            "next_seq": next_seq,
+            "jobs": jobs,
+            "views": views,
+        }))
+    }
+
+    /// Restore a checkpoint into an empty queue (a freshly started worker). All-or-nothing:
+    /// nothing is inserted unless every record validates. IDs and sequence numbers continue after
+    /// the highest restored one, so a stale `job.wait` can never match new work.
+    pub fn restore(&self, meta: &Value) -> Result<(), String> {
+        let history = history_ref(meta)?;
+        let entries = history
+            .get("jobs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "job history: missing 'jobs' array".to_string())?;
+        let mut records = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let saved: SavedJob =
+                serde_json::from_value(entry.clone()).map_err(|e| format!("job history: {e}"))?;
+            records.push(saved.into_record()?);
+        }
+        records.sort_by_key(|job| job.seq);
+        let mut ids = BTreeSet::new();
+        for job in &records {
+            if !ids.insert(job.id.clone()) {
+                return Err(format!("job history: duplicate job id '{}'", job.id));
+            }
+        }
+        let mut next_id = history.get("next_id").and_then(Value::as_u64).unwrap_or(0);
+        let mut next_seq = history.get("next_seq").and_then(Value::as_u64).unwrap_or(0);
+        for job in &records {
+            next_seq = next_seq.max(job.seq);
+            if let Some(number) = job
+                .id
+                .strip_prefix("job-")
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                next_id = next_id.max(number);
+            }
+        }
+
+        let mut g = self.lock();
+        if !g.jobs.is_empty() || !g.pending.is_empty() {
+            return Err(
+                "job history: restore needs an empty queue (a worker restores before it serves)"
+                    .to_string(),
+            );
+        }
+        for job in records {
+            let id = job.id.clone();
+            g.order.push(id.clone());
+            g.jobs.insert(id, job);
+        }
+        g.next_id = g.next_id.max(next_id);
+        g.next_seq = g.next_seq.max(next_seq);
+        self.trim(&mut g);
+        drop(g);
+        self.changed.notify_all();
+        Ok(())
+    }
+}
+
+/// Accept a [`JobQueue::checkpoint`] value directly or a logical manifest embedding it under
+/// [`HISTORY_KEY`].
+fn history_ref(meta: &Value) -> Result<&Value, String> {
+    let candidate = meta.get(HISTORY_KEY).unwrap_or(meta);
+    match candidate.get("format").and_then(Value::as_str) {
+        Some(HISTORY_FORMAT) => Ok(candidate),
+        Some(other) => Err(format!(
+            "job history: unsupported format '{other}' (this build writes '{HISTORY_FORMAT}')"
+        )),
+        None => Err(format!(
+            "job history: expected a '{HISTORY_FORMAT}' checkpoint or '{HISTORY_KEY}'"
+        )),
+    }
 }
 
 fn queue_position(g: &Inner, job: &JobRecord) -> Option<usize> {
@@ -681,7 +987,7 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
         "job_id": job.id,
         "name": job.name,
         "cmd": job.cmd,
-        "kind": job.kind.label(),
+        "kind": job.kind_label,
         "state": job.state.as_str(),
         "queue_position": position,
         "progress": round3(job.progress as f64),
@@ -1071,5 +1377,325 @@ mod tests {
         assert_eq!(view["error"]["message"], "boom");
         assert!(view["progress"].as_f64().unwrap() < 1.0);
         assert!(queue.status("job-999999").is_err());
+    }
+
+    #[test]
+    fn ids_are_unique_to_the_incarnation_and_old_shapes_stay_readable() {
+        let this = JobQueue::with_incarnation(8, "3f9a1c2d5b7e".to_string());
+        let next_boot = JobQueue::with_incarnation(8, "8c1d0e2f4a6b".to_string());
+        let first = this.submit(new_job("render.frame"));
+        let second = this.submit(new_job("render.frame"));
+        assert_eq!(first.id, "job-3f9a1c2d5b7e-000001");
+        assert_eq!(second.id, "job-3f9a1c2d5b7e-000002");
+        let later = next_boot.submit(new_job("render.frame"));
+        assert_eq!(
+            later.id, "job-8c1d0e2f4a6b-000001",
+            "each boot has its own sequence"
+        );
+        assert!(!later.id.contains(':'), "an id never carries a session");
+        // Another boot's job is unknown here rather than replayed, and the old shape reads as a
+        // plain record lookup always did: both are NOT_FOUND, not malformed.
+        let earlier = this.status("job-000001").unwrap_err();
+        assert_eq!(earlier.code, ErrorCode::NotFound);
+        assert!(
+            earlier
+                .fix_hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unique"),
+            "{earlier:?}"
+        );
+        let typo = this.status("nope").unwrap_err();
+        assert_eq!(typo.code, ErrorCode::NotFound);
+        assert!(
+            typo.fix_hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("job-3f9a"),
+            "{typo:?}"
+        );
+        assert!(valid_job_id(&first.id) && valid_job_id("job-000001"));
+        for bad in [
+            "",
+            "job-",
+            "job--1",
+            "jobs-000001",
+            "shots:job-000001",
+            "job-0001:2",
+            "job-0 1",
+        ] {
+            assert!(!valid_job_id(bad), "{bad}");
+        }
+        assert_eq!(incarnation().len(), 16);
+    }
+
+    #[test]
+    fn the_terminal_event_is_written_once_and_late_frames_are_ignored() {
+        let queue = Arc::new(JobQueue::new(32));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ends);
+        queue.on_end(Box::new(move |id, state| {
+            seen.lock().unwrap().push(format!("{id} {state}"));
+        }));
+        let job = queue.submit(new_job("render.frame"));
+        queue.take_next().expect("running");
+        queue.finish(
+            &job.id,
+            JobOutcome::Succeeded(json!({"frames_rendered": 1})),
+        );
+        // A second outcome is a no-op: the first terminal transition is the job's result.
+        queue.finish(
+            &job.id,
+            JobOutcome::Failed(ErrorBody {
+                code: ErrorCode::BlenderError,
+                message: "late".to_string(),
+                fix_hint: None,
+                details: None,
+            }),
+        );
+        // A frame racing the outcome must not reopen the job.
+        queue.progress_event(ProgressEvent {
+            job_id: job.id.clone(),
+            frame: 9,
+            frames_done: 9,
+            total_frames: 10,
+            progress: 0.9,
+            stage: "render".to_string(),
+        });
+        let view = queue.status(&job.id).unwrap();
+        assert_eq!(view["state"], "succeeded");
+        assert_eq!(view["stage"], "succeeded");
+        assert_eq!(view["progress"], 1.0);
+        assert_eq!(view["result"]["frames_rendered"], 1);
+        let stages: Vec<String> = queue
+            .subscribe(&job.id)
+            .unwrap()
+            .0
+            .iter()
+            .map(|event| event.stage.clone())
+            .collect();
+        assert_eq!(
+            stages
+                .iter()
+                .filter(|stage| stage.as_str() == "succeeded")
+                .count(),
+            1,
+            "{stages:?}"
+        );
+        assert!(!stages.iter().any(|stage| stage == "render"), "{stages:?}");
+        assert_eq!(ends.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_queued_cancel_ends_the_job_once() {
+        let queue = Arc::new(JobQueue::new(32));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ends);
+        queue.on_end(Box::new(move |id, state| {
+            seen.lock().unwrap().push(format!("{id} {state}"));
+        }));
+        let job = queue.submit(new_job("render.sequence"));
+        queue.cancel(&job.id).unwrap();
+        let (_, info) = queue.cancel(&job.id).unwrap();
+        assert!(info.already_terminal);
+        queue.finish(&job.id, JobOutcome::Cancelled("late".to_string()));
+        assert_eq!(
+            ends.lock().unwrap().clone(),
+            vec![format!("{} cancelled", job.id)]
+        );
+        assert!(queue.take_next().is_none(), "a cancelled job never runs");
+    }
+    fn finished(queue: &JobQueue, cmd: &str, outcome: JobOutcome) -> JobRecord {
+        let job = queue.submit(new_job(cmd));
+        queue.take_next().expect("job runs");
+        queue.finish(&job.id, outcome);
+        job
+    }
+
+    #[test]
+    fn checkpoint_refuses_active_work_and_names_it() {
+        let queue = JobQueue::new(32);
+        let job = queue.submit(new_job("render.sequence"));
+        assert!(!queue.can_park());
+        let error = queue.checkpoint().unwrap_err();
+        assert!(
+            error.contains(&job.id) && error.contains("queued"),
+            "{error}"
+        );
+
+        queue.take_next().unwrap();
+        assert!(!queue.can_park());
+        let error = queue.checkpoint().unwrap_err();
+        assert!(error.contains("running"), "{error}");
+
+        queue.finish(
+            &job.id,
+            JobOutcome::Succeeded(json!({"frames_rendered": 1})),
+        );
+        assert!(queue.can_park());
+        assert!(queue.checkpoint().is_ok());
+    }
+
+    #[test]
+    fn checkpoint_round_trips_terminal_history_and_continues_ids() {
+        let queue = JobQueue::new(32);
+        let done = finished(
+            &queue,
+            "render.sequence",
+            JobOutcome::Succeeded(json!({
+                "frames": [{"frame": 1, "path": "/tmp/opencode/shot/f_0001.png"}],
+            })),
+        );
+        let failed = finished(
+            &queue,
+            "bake.physics",
+            JobOutcome::Failed(ErrorBody::new(ErrorCode::BlenderError, "boom")),
+        );
+
+        let meta = queue.checkpoint().unwrap();
+        assert_eq!(meta["format"], HISTORY_FORMAT);
+        assert_eq!(meta["session"], "test");
+        assert_eq!(meta["jobs"].as_array().unwrap().len(), 2);
+
+        let restored = JobQueue::new(32);
+        restored.restore(&meta).unwrap();
+        assert!(restored.can_park());
+        let filter = cmd_jobs::JobFilter::default();
+        assert_eq!(
+            restored.list(&filter).unwrap(),
+            queue.list(&filter).unwrap()
+        );
+        assert_eq!(
+            restored.status(&done.id).unwrap(),
+            queue.status(&done.id).unwrap()
+        );
+        assert_eq!(
+            restored.status(&failed.id).unwrap(),
+            queue.status(&failed.id).unwrap()
+        );
+        let waited = restored.wait(&done.id, Duration::ZERO).unwrap();
+        assert_eq!(waited["state"], "succeeded");
+        assert_eq!(waited["timed_out"], false);
+        let (backlog, _) = restored.subscribe(&done.id).expect("history replays");
+        assert_eq!(
+            backlog.last().map(|event| event.stage.as_str()),
+            Some("succeeded")
+        );
+
+        let next = restored.submit(new_job("render.frame"));
+        assert!(
+            next.id.ends_with("-000003"),
+            "ids continue, never reused: {}",
+            next.id
+        );
+        assert_eq!(next.seq, 3);
+    }
+
+    #[test]
+    fn rehydrate_keeps_the_full_event_history_for_old_jobs() {
+        let queue = JobQueue::new(8);
+        let job = queue.submit(new_job("render.sequence"));
+        queue.take_next().unwrap();
+        let total = MAX_EVENTS_PER_JOB as i32 + 16;
+        for frame in 1..=total {
+            queue.progress_event(ProgressEvent::new(&job.id, frame, frame, total, "render"));
+        }
+        queue.finish(
+            &job.id,
+            JobOutcome::Succeeded(json!({"frames_rendered": 1})),
+        );
+        let (live, _) = queue.subscribe(&job.id).unwrap();
+        assert_eq!(live.len(), MAX_EVENTS_PER_JOB, "live keeps its tail cap");
+
+        let first = queue.checkpoint().unwrap();
+        assert!(
+            first.get("files").is_none(),
+            "the checkpoint carries no derived file list: {first}"
+        );
+        assert_eq!(
+            first["jobs"][0]["events"].as_array().unwrap().len(),
+            MAX_EVENTS_PER_JOB
+        );
+
+        let parked = JobQueue::new(8);
+        parked.restore(&first).unwrap();
+        let (backlog, _) = parked.subscribe(&job.id).expect("history replays");
+        assert!(
+            backlog.len() > 32,
+            "a parked job replays the whole live tail, not a 32-event stub: {}",
+            backlog.len()
+        );
+        assert_eq!(backlog, live);
+        let filter = cmd_jobs::JobFilter::default();
+        assert_eq!(
+            parked.status(&job.id).unwrap(),
+            queue.status(&job.id).unwrap()
+        );
+        assert_eq!(parked.list(&filter).unwrap(), queue.list(&filter).unwrap());
+        assert_eq!(
+            parked.wait(&job.id, Duration::ZERO).unwrap(),
+            queue.wait(&job.id, Duration::ZERO).unwrap()
+        );
+
+        // Successive rehydrate: parking the restored worker is steady, not lossy.
+        let second = parked.checkpoint().unwrap();
+        let again = JobQueue::new(8);
+        again.restore(&second).unwrap();
+        assert_eq!(again.subscribe(&job.id).unwrap().0, live);
+    }
+
+    #[test]
+    fn checkpoint_keeps_history_within_the_queue_cap() {
+        let queue = JobQueue::new(8);
+        for _ in 0..12 {
+            finished(&queue, "render.frame", JobOutcome::Succeeded(json!({})));
+        }
+        let meta = queue.checkpoint().unwrap();
+        assert_eq!(meta["jobs"].as_array().unwrap().len(), 8);
+        let restored = JobQueue::new(8);
+        restored.restore(&meta).unwrap();
+        let list = restored.list(&cmd_jobs::JobFilter::default()).unwrap();
+        assert_eq!(list["total"], 8);
+    }
+
+    #[test]
+    fn restore_rejects_active_foreign_or_malformed_history() {
+        let queue = JobQueue::new(16);
+        let error = queue
+            .restore(&json!({"format": "ba-jobs/99", "jobs": []}))
+            .unwrap_err();
+        assert!(error.contains("ba-jobs/99"), "{error}");
+        let error = queue.restore(&json!({"jobs": []})).unwrap_err();
+        assert!(error.contains("job history"), "{error}");
+
+        let active = json!({
+            "format": HISTORY_FORMAT,
+            "jobs": [{
+                "id": "job-000001", "seq": 1, "name": "render.frame", "cmd": "render.frame",
+                "kind": "command", "session_id": "test", "state": "running", "created_at": 1.0
+            }],
+        });
+        let error = queue.restore(&active).unwrap_err();
+        assert!(
+            error.contains("job-000001") && error.contains("running"),
+            "{error}"
+        );
+        let list = queue.list(&cmd_jobs::JobFilter::default()).unwrap();
+        assert_eq!(list["total"], 0, "a failed restore inserts nothing: {list}");
+
+        let record = json!({
+            "id": "job-000002", "seq": 2, "name": "render.frame", "cmd": "render.frame",
+            "kind": "command", "session_id": "test", "state": "succeeded", "created_at": 1.0
+        });
+        let duplicate = json!({"format": HISTORY_FORMAT, "jobs": [record.clone(), record]});
+        let error = queue.restore(&duplicate).unwrap_err();
+        assert!(error.contains("duplicate"), "{error}");
+
+        let source = JobQueue::new(16);
+        finished(&source, "render.frame", JobOutcome::Succeeded(json!({})));
+        let meta = source.checkpoint().unwrap();
+        queue.restore(&meta).unwrap();
+        let error = queue.restore(&meta).unwrap_err();
+        assert!(error.contains("empty queue"), "{error}");
     }
 }

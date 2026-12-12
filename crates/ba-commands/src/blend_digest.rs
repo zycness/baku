@@ -361,8 +361,11 @@ impl Sdna {
     }
 }
 
-/// Fields that only cache evaluation results: (struct, member, bits kept).
-const EVALUATION_FIELDS: [(&str, &str, u8); 11] = [
+/// Fields that only cache evaluation results or process identity: (struct, member, bits kept).
+const EVALUATION_FIELDS: [(&str, &str, u8); 12] = [
+    // Linked objects are written as bare ID stubs. Blender assigns these
+    // a new session_uid on load; their identity is the ID name and library.
+    ("ID", "session_uid", 0),
     ("Object", "base_flag", 0),
     ("Object", "base_local_view_bits", 0),
     // A view-layer Base caches what the depsgraph last saw: every flag but the user's

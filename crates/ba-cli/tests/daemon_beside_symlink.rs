@@ -8,7 +8,8 @@ use std::process::Command;
 
 #[test]
 fn ba_through_a_symlink_starts_the_daemon_beside_the_binary() {
-    let root = std::env::temp_dir().join(format!("ba-symlinked-{}", std::process::id()));
+    let root =
+        ba_protocol::transport::test_root().join(format!("ba-symlinked-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (install, links) = (root.join("install/bin"), root.join("links"));
     std::fs::create_dir_all(&install).unwrap();

@@ -258,18 +258,9 @@ fn refuse_windows_name(op: &str, path: &str, part: &std::ffi::OsStr) -> Result<(
             "fs.{op} '{path}': ':' in a file name names an NTFS alternate data stream, not a text file, and is refused"
         ));
     }
-    let stem = name
-        .trim_end_matches([' ', '.'])
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let numbered = stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && matches!(stem.as_bytes()[3], b'1'..=b'9');
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+    if !crate::state::plain_file_name(&name) {
         return Err(format!(
-            "fs.{op} '{path}' names the Windows device '{stem}' and is refused; fs reads and writes text files only"
+            "fs.{op} '{path}' names a Windows device or invalid file name and is refused"
         ));
     }
     Ok(())

@@ -36,6 +36,25 @@ pub const ENV_OVERRIDES: &[&str] = &[
 /// Default number of machine-wide GPU slots (config gpu_slots).
 pub const DEFAULT_GPU_SLOTS: usize = 2;
 
+/// Default cap on resident GPU-capable workers, machine-wide (config max_gpu_sessions).
+pub const DEFAULT_MAX_GPU_SESSIONS: usize = 3;
+/// Hard ceiling for config max_gpu_sessions.
+pub const MAX_GPU_SESSIONS_CEILING: usize = 64;
+
+/// Default disk budget for parked sessions, 4 GiB (config max_parked_bytes).
+pub const DEFAULT_MAX_PARKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Hard ceiling for config max_parked_bytes (1 TiB).
+pub const MAX_PARKED_BYTES_CEILING: u64 = 1 << 40;
+
+/// Default expiry of a parked session, 24 hours (config parked_ttl_secs).
+pub const DEFAULT_PARKED_TTL_SECS: u64 = 24 * 60 * 60;
+/// Hard ceiling for config parked_ttl_secs (7 days).
+pub const PARKED_TTL_SECS_CEILING: u64 = 604_800;
+
+/// Host policy keys: machine-wide limits read only from the host config file. A session may
+/// not override one (a per-session override could raise a shared limit for everyone).
+pub const HOST_POLICY_KEYS: &[&str] = &["max_gpu_sessions", "max_parked_bytes", "parked_ttl_secs"];
+
 /// Cycles device names accepted by config.cycles_device. AUTO picks the
 /// first entry of [`CYCLES_AUTO_ORDER`] that has a usable device on this machine.
 pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"];
@@ -124,6 +143,8 @@ pub const SCRIPT_MAX_SOURCE_BYTES_CEILING: u64 = 1 << 30;
 
 /// Default bound for the shared shader cache (4 GiB).
 pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+/// Hard ceiling for config shader_cache_size (64 GiB).
+pub const SHADER_CACHE_SIZE_CEILING: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -144,7 +165,9 @@ pub struct BaConfig {
     pub cache_dir: Option<PathBuf>,
     /// Default command timeout in milliseconds (0 means no client timeout).
     pub default_timeout_ms: u64,
-    /// Stop an idle daemon after this many seconds (0 disables idle shutdown).
+    /// After this many idle seconds (no command, job or request in flight) an idle GPU resident
+    /// parks its scene and stops, giving up its GPU worker; a GPU-free worker, or a refused or
+    /// unavailable park, shuts down instead. 0 disables both.
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
@@ -175,6 +198,15 @@ pub struct BaConfig {
     /// The task system (`ba task`, `put`, `wait`, `status`; MCP task, put, wait, status): when
     /// false none of it is registered and daemons record no job events.
     pub tasks: bool,
+    /// Host policy, host config file only: at most this many GPU-capable workers resident
+    /// machine-wide, across runtime roots. Parked sessions hold none. Positive.
+    pub max_gpu_sessions: usize,
+    /// Host policy, host config file only: disk budget in bytes for parked sessions
+    /// (checkpoints, snapshots, journaled results); 0 disables parking.
+    pub max_parked_bytes: u64,
+    /// Host policy, host config file only: expire a parked session unclaimed for this many
+    /// seconds, oldest parked first; 0 never expires.
+    pub parked_ttl_secs: u64,
 }
 
 impl Default for BaConfig {
@@ -197,6 +229,9 @@ impl Default for BaConfig {
             script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             script_module_paths: Vec::new(),
             tasks: true,
+            max_gpu_sessions: DEFAULT_MAX_GPU_SESSIONS,
+            max_parked_bytes: DEFAULT_MAX_PARKED_BYTES,
+            parked_ttl_secs: DEFAULT_PARKED_TTL_SECS,
         }
     }
 }
@@ -235,6 +270,39 @@ pub enum ConfigError {
 }
 
 impl BaConfig {
+    /// Check the host policy keys ([HOST_POLICY_KEYS]): max_gpu_sessions is positive, the byte
+    /// and second budgets may be 0 (parking disabled, never expiring). Host policy comes only
+    /// from the host config file; an invalid value is reported and defaults apply.
+    pub fn validate_host_policy(&self) -> Result<(), String> {
+        if !(1..=MAX_GPU_SESSIONS_CEILING).contains(&self.max_gpu_sessions) {
+            return Err(format!(
+                "max_gpu_sessions must be 1..={MAX_GPU_SESSIONS_CEILING} (got {})",
+                self.max_gpu_sessions
+            ));
+        }
+        if self.max_parked_bytes > MAX_PARKED_BYTES_CEILING {
+            return Err(format!(
+                "max_parked_bytes must be 0..={MAX_PARKED_BYTES_CEILING} (got {})",
+                self.max_parked_bytes
+            ));
+        }
+        if self.parked_ttl_secs > PARKED_TTL_SECS_CEILING {
+            return Err(format!(
+                "parked_ttl_secs must be 0..={PARKED_TTL_SECS_CEILING} (got {})",
+                self.parked_ttl_secs
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replace the host policy keys with their defaults: an invalid value in the host file must
+    /// never widen a shared limit.
+    pub fn reset_host_policy(&mut self) {
+        self.max_gpu_sessions = DEFAULT_MAX_GPU_SESSIONS;
+        self.max_parked_bytes = DEFAULT_MAX_PARKED_BYTES;
+        self.parked_ttl_secs = DEFAULT_PARKED_TTL_SECS;
+    }
+
     /// The GPU admission priority of `session` (config gpu_priority): its exact name, else the
     /// longest matching `prefix*`, else 0; clamped to -100..=100.
     pub fn gpu_priority_of(&self, session: &str) -> i32 {
@@ -528,5 +596,57 @@ fn restrict_permissions(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_policy_defaults_and_validation() {
+        let cfg = BaConfig::default();
+        assert_eq!(cfg.max_gpu_sessions, 3);
+        assert_eq!(cfg.max_parked_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.parked_ttl_secs, 86_400);
+        assert!(cfg.validate_host_policy().is_ok());
+
+        let mut bad = cfg.clone();
+        bad.max_gpu_sessions = 0;
+        assert!(
+            bad.validate_host_policy().is_err(),
+            "0 residents must be rejected"
+        );
+        bad.max_gpu_sessions = MAX_GPU_SESSIONS_CEILING + 1;
+        assert!(bad.validate_host_policy().is_err());
+        bad.max_gpu_sessions = DEFAULT_MAX_GPU_SESSIONS;
+        bad.max_parked_bytes = MAX_PARKED_BYTES_CEILING + 1;
+        assert!(bad.validate_host_policy().is_err());
+        bad.max_parked_bytes = 0;
+        bad.parked_ttl_secs = PARKED_TTL_SECS_CEILING + 1;
+        assert!(bad.validate_host_policy().is_err());
+        bad.parked_ttl_secs = 0;
+        assert!(
+            bad.validate_host_policy().is_ok(),
+            "0 disables parking/expiry"
+        );
+
+        let partial: BaConfig = serde_json::from_str(r#"{"gpu_slots": 1}"#).unwrap();
+        assert_eq!(
+            (
+                partial.max_gpu_sessions,
+                partial.max_parked_bytes,
+                partial.parked_ttl_secs
+            ),
+            (3, 4 * 1024 * 1024 * 1024, 86_400)
+        );
+
+        let json = serde_json::to_value(&cfg).unwrap();
+        for key in HOST_POLICY_KEYS {
+            assert!(
+                json.get(*key).is_some(),
+                "{key} must be in the serialized config"
+            );
+        }
     }
 }

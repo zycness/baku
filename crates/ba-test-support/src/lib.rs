@@ -196,3 +196,30 @@ mod iokit {
             .into_owned()
     }
 }
+
+/// Check process exit independently of any session record, which can disappear before exit.
+pub fn process_gone(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: signal zero checks existence without sending a signal.
+        unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: only query whether the process is signalled; close our handle once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return std::io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_INVALID_PARAMETER as i32);
+            }
+            let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            CloseHandle(handle);
+            exited
+        }
+    }
+}
