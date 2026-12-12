@@ -3271,6 +3271,42 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "files": result.get("files").cloned().unwrap_or(Value::Null),
             }));
         }
+        // The BVH add-on's operators are host-dispatched (ba-bl-ops carries their metadata, so
+        // schema exposes them, but their bodies live in asset::bvh). Their poll is the add-on's:
+        // import always runs, export needs an active armature.
+        if matches!(op, "import_anim.bvh" | "export_anim.bvh") {
+            let started = Instant::now();
+            if op == "export_anim.bvh" {
+                let active = override_value
+                    .get("active_object")
+                    .or_else(|| override_value.get("object"))
+                    .and_then(Value::as_str);
+                let polled = crate::handlers::asset::bvh_export_poll(ctx.engine, active)
+                    .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+                if !polled {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        "Operator 'export_anim.bvh' poll() is false: no active armature object",
+                    )
+                    .with_hint(
+                        "Make an armature object active (view_layer.objects.active) or pass context_override.active_object.",
+                    ));
+                }
+            }
+            if op == "import_anim.bvh" {
+                crate::handlers::asset::import_bvh(ctx.engine, &args)
+            } else {
+                let active = override_value
+                    .get("active_object")
+                    .or_else(|| override_value.get("object"))
+                    .and_then(Value::as_str);
+                crate::handlers::asset::export_bvh(ctx.engine, &args, active)
+            }
+            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+            return Ok(
+                json!({"op":op,"polled":true,"status":["FINISHED"],"elapsed_ms":round3(started.elapsed().as_secs_f64()*1000.)}),
+            );
+        }
         if matches!(op, "import_scene.gltf" | "export_scene.gltf") {
             let path = args["filepath"]
                 .as_str()
@@ -3435,6 +3471,23 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "import_scene.gltf" | "export_scene.gltf" | "import_curve.svg"
             ) {
                 return Ok(Val::bool(true));
+            }
+            if matches!(op.as_str(), "import_anim.bvh" | "export_anim.bvh") {
+                if op == "import_anim.bvh" {
+                    return Ok(Val::bool(true));
+                }
+                let polled = with_session(|ctx, _| {
+                    crate::handlers::asset::bvh_export_poll(ctx.engine, None)
+                });
+                return match polled {
+                    Some(Ok(can_run)) => Ok(Val::bool(can_run)),
+                    Some(Err(error)) => Err(op_thrown(
+                        cx,
+                        shown,
+                        &CommandError::new(ErrorCode::BlenderError, error),
+                    )),
+                    None => Err(cx.error("bpy.ops: the session is no longer serving this script")),
+                };
             }
             let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
             return match polled {

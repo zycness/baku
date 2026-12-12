@@ -5,6 +5,7 @@
 //! go through Blender operators via ba_asset_io_json, with their specific option names
 //! mapped by exporter_options.
 
+mod bvh;
 mod fbx;
 mod gltf;
 mod scene;
@@ -520,6 +521,26 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         );
     }
     Ok(result)
+}
+
+/// Native implementation of Blender's import_anim.bvh keyword interface.
+pub fn import_bvh(engine: &BlenderEngine, options: &Value) -> Result<Value, String> {
+    bvh::import::load(engine, options)
+}
+
+/// Native implementation of Blender's export_anim.bvh keyword interface. `active` is a
+/// context_override's object name, otherwise the context's active object is exported.
+pub fn export_bvh(
+    engine: &BlenderEngine,
+    options: &Value,
+    active: Option<&str>,
+) -> Result<Value, String> {
+    bvh::export::save(engine, options, active)
+}
+
+/// export_anim.bvh's poll(): the active object (or the override's) is an armature.
+pub fn bvh_export_poll(engine: &BlenderEngine, active: Option<&str>) -> Result<bool, String> {
+    bvh::export::poll(engine, active)
 }
 
 /// Native implementation of Blender's export_scene.gltf keyword interface.

@@ -7,6 +7,10 @@
 //! enum items). js_module_source() concatenates the modular JavaScript implementation with this
 //! table as JSON, so the runtime defaults, schemas and operator bodies cannot drift apart.
 //!
+//! A few operators have their metadata here but their body in the host (see HOST_DISPATCHED,
+//! the io_anim_bvh add-on's import/export): schema.search and schema.describe see their full
+//! schemas, and bpy.ops reaches RNA for them instead of the JavaScript runtime.
+//!
 //! Zero C++: everything here is Rust metadata and JavaScript run by script.run.
 
 mod specs_b3;
@@ -14,6 +18,7 @@ mod specs_b3;
 pub const BLENDER_VERSION: &str = "5.3.0";
 
 mod specs_b5;
+mod specs_bvh;
 
 mod specs_poselib;
 mod specs_svg;
@@ -1105,11 +1110,25 @@ pub static BATCHES: &[&[OpSpec]] = &[
     specs_uv_layout::SPECS,
     specs_poselib::SPECS,
     specs_svg::SPECS,
+    specs_bvh::SPECS,
 ];
 
-/// Whether the identifier, canonical lowercase category.name, is implemented natively.
+/// Operators whose metadata is native but whose body the host runs: they read and write files and
+/// Blender data through ba-commands (asset::bvh), so bpy.ops must reach RNA for them rather than
+/// the bl_ops runtime. They are part of the table so schema.search and schema.describe see their
+/// full schemas, and `is_native_bl_op` answers false for them.
+pub static HOST_DISPATCHED: &[&str] = &["import_anim.bvh", "export_anim.bvh"];
+
+/// Whether the identifier, canonical lowercase category.name, is host-dispatched (metadata here,
+/// body in ba-commands).
+pub fn is_host_dispatched(id: &str) -> bool {
+    HOST_DISPATCHED.contains(&id)
+}
+
+/// Whether the identifier, canonical lowercase category.name, is implemented natively by the
+/// bl_ops runtime (JavaScript bodies beside this table).
 pub fn is_native_bl_op(id: &str) -> bool {
-    all_specs().iter().any(|spec| spec.id == id)
+    all_specs().iter().any(|spec| spec.id == id) && !is_host_dispatched(id)
 }
 
 /// Every native operator, in Blender registration order.
