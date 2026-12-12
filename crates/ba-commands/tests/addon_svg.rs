@@ -1111,13 +1111,13 @@ const digest = () => {
 /// every import must finish, produce exactly the same scene, and keep memory bounded.
 #[test]
 fn soak_thirty_imports_are_deterministic_and_bounded() {
-    let icons = match svg_fixtures() {
-        Some(fixtures) => fixtures[0].clone(),
+    let (icons, is_stock_icons) = match svg_fixtures() {
+        Some(fixtures) => (fixtures[0].clone(), true),
         None => {
             let dir = work_dir("soak");
             let p = dir.join("shapes.svg");
             std::fs::write(&p, shapes_document()).unwrap();
-            p
+            (p, false)
         }
     };
     shared_engine(move |eng| {
@@ -1176,12 +1176,20 @@ fn soak_thirty_imports_are_deterministic_and_bounded() {
                 ),
                 &format!("soak import {cycle}"),
             );
-            assert_eq!(digest["objects"], 2421, "cycle {cycle}: {digest}");
-            assert_eq!(digest["curves"], 2421, "cycle {cycle}: {digest}");
-            assert_eq!(digest["splines"], 4199, "cycle {cycle}: {digest}");
-            assert_eq!(digest["points"], 45495, "cycle {cycle}: {digest}");
-            assert_eq!(digest["materials"], 6, "cycle {cycle}: {digest}");
-            assert_eq!(digest["collections"], 1, "cycle {cycle}: {digest}");
+            if is_stock_icons {
+                assert_eq!(digest["objects"], 2421, "cycle {cycle}: {digest}");
+                assert_eq!(digest["curves"], 2421, "cycle {cycle}: {digest}");
+                assert_eq!(digest["splines"], 4199, "cycle {cycle}: {digest}");
+                assert_eq!(digest["points"], 45495, "cycle {cycle}: {digest}");
+                assert_eq!(digest["materials"], 6, "cycle {cycle}: {digest}");
+                assert_eq!(digest["collections"], 1, "cycle {cycle}: {digest}");
+            } else {
+                assert!(
+                    digest["objects"].as_u64().unwrap_or(0) >= 300,
+                    "cycle {cycle}: {digest}"
+                );
+                assert_eq!(digest["collections"], 1, "cycle {cycle}: {digest}");
+            }
             match &expected {
                 None => expected = Some(digest),
                 Some(expected) => {

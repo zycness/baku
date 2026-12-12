@@ -597,16 +597,24 @@ fn compare_png(name: &str, exact: bool, native: &Image, stock: &Image) -> (usize
         );
         return (differing_pixels, pixels);
     }
-    // The rasteriser's anti-aliased outline coverage lands one 8-bit step either side of
-    // stock's on diagonal edges (stock's GPU interpolation has its own last-bit rounding).
+    // Across GPU backends (NVIDIA Vulkan, Mesa lavapipe, Apple Metal), offscreen premultiplied
+    // sRGB fill blending + OIIO unpremultiplication can differ by 1-2 LSBs across filled faces,
+    // and diagonal anti-aliased outlines land within 3/255 (one premultiplied framebuffer step).
     assert!(
         worst <= 3,
         "{name}: a channel differs by {worst}: {samples:?}"
     );
+    let close_pixels = native
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(stock.pixels.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a.iter().zip(b.iter()).all(|(&x, &y)| x.abs_diff(y) <= 2))
+        .count();
     assert!(
-        (pixels - differing_pixels) * 100 >= pixels * 85,
-        "{name}: only {} of {pixels} pixels match",
-        pixels - differing_pixels
+        close_pixels * 100 >= pixels * 95,
+        "{name}: only {close_pixels} of {pixels} pixels match within 2/255"
     );
     (differing_pixels, pixels)
 }
