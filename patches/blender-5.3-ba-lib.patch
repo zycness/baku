@@ -22,6 +22,26 @@ index 99491051..4a2a4ef6 100644
  # NDEBUG is the standard C define to disable asserts.
  if(WITH_ASSERT_RELEASE)
    # CMake seemingly be setting the NDEBUG flag on its own already on some configurations
+diff --git a/build_files/cmake/macros.cmake b/build_files/cmake/macros.cmake
+index fe2899ac..6aae9c2a 100644
+--- a/build_files/cmake/macros.cmake
++++ b/build_files/cmake/macros.cmake
+@@ -1529,7 +1529,14 @@ function(windows_install_shared_manifest)
+   if(WINDOWS_INSTALL_RELEASE)
+     set(WINDOWS_CONFIGURATIONS "${WINDOWS_CONFIGURATIONS};Release;RelWithDebInfo;MinSizeRel")
+   endif()
+-  if(NOT WITH_PYTHON_MODULE)
++  if(WITH_BAKU_LIB)
++    # The host executable has no Blender side-by-side manifest. Install beside baku.dll.
++    install(
++      FILES ${WINDOWS_INSTALL_FILES}
++      DESTINATION "."
++      CONFIGURATIONS ${WINDOWS_CONFIGURATIONS}
++    )
++  elseif(NOT WITH_PYTHON_MODULE)
+     # Blender executable with manifest.
+     if(WINDOWS_INSTALL_DEBUG)
+       list(APPEND WINDOWS_SHARED_MANIFEST_DEBUG ${WINDOWS_INSTALL_FILES})
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
 index 8f7b3c44..7d6022c3 100644
 --- a/intern/cycles/blender/CCL_api.h
@@ -628,6 +648,20 @@ index e89b3cc3..77d3d3f6 100644
  /**
   * Stupid macro to hide the few *valid* usages of `G.main` (from startup/exit code e.g.),
   * helps with cleanup task.
+diff --git a/source/blender/blenkernel/intern/appdir.cc b/source/blender/blenkernel/intern/appdir.cc
+index 423d58b3..8606bd8b 100644
+--- a/source/blender/blenkernel/intern/appdir.cc
++++ b/source/blender/blenkernel/intern/appdir.cc
+@@ -919,7 +919,8 @@ static void where_am_i(char *program_filepath,
+   }
+ #  endif
+ 
+-#  ifdef _WIN32
++  /* Baku passes the loaded DLL path. The host (e.g. a Cargo test) may be elsewhere. */
++#  if defined(_WIN32) && !defined(WITH_BAKU_LIB)
+   {
+     wchar_t *fullname_16 = MEM_new_array_uninitialized<wchar_t>(program_filepath_maxncpy,
+                                                                 "ProgramPath");
 diff --git a/source/blender/blenkernel/intern/bpath.cc b/source/blender/blenkernel/intern/bpath.cc
 index fe72aae7..14094d3e 100644
 --- a/source/blender/blenkernel/intern/bpath.cc
@@ -3385,7 +3419,7 @@ index 2c262d52..c636c42e 100644
    GPU_init();
  
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..3d34ca22 100644
+index 75b66379..e8ee74db 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,18 @@ set(INC
@@ -3407,6 +3441,15 @@ index 75b66379..3d34ca22 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
+@@ -161,7 +169,7 @@ if(CMAKE_GENERATOR MATCHES "^Visual Studio.+")
+ endif()
+ 
+ # MSVC 2010 gives linking errors with the manifest.
+-if(WIN32 AND NOT UNIX)
++if(WIN32 AND NOT UNIX AND NOT WITH_BAKU_LIB)
+   add_definitions(
+     -DBLEN_VER_RC_STR="${BLENDER_VERSION}"
+     -DBLEN_VER_RC_1=${BLENDER_VERSION_MAJOR}
 @@ -298,7 +306,40 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
@@ -3449,7 +3492,20 @@ index 75b66379..3d34ca22 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +480,10 @@ elseif(APPLE)
+@@ -422,7 +463,11 @@ elseif(WIN32)
+   else()
+     set(TARGETDIR_VER "${BLENDER_VERSION}")
+     set(TARGETDIR_TEXT ".")
+-    set(TARGETDIR_LIB "blender.shared")
++    if(WITH_BAKU_LIB)
++      set(TARGETDIR_LIB ".")
++    else()
++      set(TARGETDIR_LIB "blender.shared")
++    endif()
+     set(TARGETDIR_EXE ".")
+   endif()
+   set(TARGETDIR_SITE_PACKAGES "${TARGETDIR_VER}/python/lib/site-packages")
+@@ -439,6 +484,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -3460,7 +3516,7 @@ index 75b66379..3d34ca22 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +899,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +903,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3471,7 +3527,25 @@ index 75b66379..3d34ca22 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +1879,90 @@ elseif(WIN32)
+@@ -1109,7 +1162,7 @@ if(UNIX AND NOT APPLE)
+   endif()
+ 
+ elseif(WIN32)
+-  if(WITH_WINDOWS_EXTERNAL_MANIFEST)
++  if(WITH_WINDOWS_EXTERNAL_MANIFEST AND NOT WITH_BAKU_LIB)
+     install(
+       FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
+       DESTINATION "."
+@@ -1767,7 +1820,7 @@ elseif(WIN32)
+   endif()
+ 
+ 
+-  if(NOT WITH_PYTHON_MODULE)
++  if(NOT WITH_PYTHON_MODULE AND NOT WITH_BAKU_LIB)
+     cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
+     # Configure then generate file. Note that this copies the literal generator
+     # for the Python executable name. So the file needs to be generated afterwards
+@@ -1830,80 +1883,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -3606,12 +3680,12 @@ index 75b66379..3d34ca22 100644
 -      DESTINATION "./Blender.app/Contents/PlugIns"
 +      FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
 +      DESTINATION "Blender.app/Contents"
-     )
++    )
 +
 +    install_dir(
 +      ${OSX_APP_SOURCEDIR}/Contents/Resources
 +      "Blender.app/Contents"
-+    )
+     )
 +
 +    if(WITH_BLENDER_THUMBNAILER)
 +      install(
@@ -3622,7 +3696,7 @@ index 75b66379..3d34ca22 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2010,7 @@ elseif(APPLE)
+@@ -1951,7 +2014,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -3631,12 +3705,42 @@ index 75b66379..3d34ca22 100644
      cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
      configure_file(
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
+@@ -2127,7 +2190,7 @@ if((DEFINED LIBDIR) AND TARGETDIR_LIB)
+         ${USD_LIBRARY_DIR}/usd
+         DESTINATION ${TARGETDIR_LIB}
+       )
+-      install(DIRECTORY ${LIBDIR}/usd/plugin/usd/ DESTINATION "blender.shared/usd")
++      install(DIRECTORY ${LIBDIR}/usd/plugin/usd/ DESTINATION "${TARGETDIR_LIB}/usd")
+     elseif(USD_PYTHON_SUPPORT)
+       install(DIRECTORY
+         ${USD_LIBRARY_DIR}/usd
+@@ -2225,7 +2288,10 @@ endif()
+ # -----------------------------------------------------------------------------
+ # Setup launcher
+ 
+-if(WIN32 AND NOT WITH_PYTHON_MODULE)
++if(WIN32 AND WITH_BAKU_LIB)
++  install(TARGETS blender RUNTIME DESTINATION "." ARCHIVE DESTINATION ".")
++  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++elseif(WIN32 AND NOT WITH_PYTHON_MODULE)
+   set(BLENDER_BIN "blender.exe")
+   install(
+     TARGETS blender blender-launcher
+@@ -2248,7 +2314,7 @@ endif()
+ 
+ # -----------------------------------------------------------------------------
+ # Windows shared library manifest
+-if(WIN32)
++if(WIN32 AND NOT WITH_BAKU_LIB)
+   windows_generate_shared_manifest()
+ endif()
+ 
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..12c3d2e8
+index 00000000..3f7445a3
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3244 @@
+@@ -0,0 +1,3252 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3653,13 +3757,17 @@ index 00000000..12c3d2e8
 +#include <fstream>
 +#include <sstream>
 +#include <string>
-+#include <sys/stat.h>
 +
 +#include <fmt/format.h>
 +
 +#include "MEM_guardedalloc.h"
 +
 +#include "BLI_listbase.hh"
++#ifndef _WIN32
++#  include <sys/stat.h>
++#endif
++
++#include "BLI_fileops.hh"
 +#include "BLI_path_utils.hh"
 +#include "BLI_serialize.hh"
 +#include "BLI_set.hh"
@@ -3793,34 +3901,34 @@ index 00000000..12c3d2e8
 +
 +static uint64_t file_size_bytes(const char *path)
 +{
-+  struct stat st;
-+  if (path && stat(path, &st) == 0) {
++  BLI_stat_t st;
++  if (path && BLI_stat(path, &st) == 0) {
 +    return static_cast<uint64_t>(st.st_size);
 +  }
 +  return 0;
 +}
 +
-+static bool dir_exists(const std::string &path)
-+{
-+  struct stat st;
-+  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-+}
-+
 +static void maybe_set_system_resources(const char *program_path)
 +{
-+  if (std::getenv("BLENDER_SYSTEM_RESOURCES") != nullptr) {
++  if (BLI_getenv("BLENDER_SYSTEM_RESOURCES") != nullptr) {
 +    return;
 +  }
 +  if (!program_path || !program_path[0]) {
 +    return;
 +  }
 +  std::string p(program_path);
-+  size_t slash = p.find_last_of('/');
++  size_t slash = p.find_last_of("/\\");
 +  std::string dir = (slash == std::string::npos) ? "." : p.substr(0, slash);
 +  std::string ver = std::to_string(BLENDER_VERSION / 100) + "." + std::to_string(BLENDER_VERSION % 100);
 +  std::string cand = dir + "/" + ver;
-+  if (dir_exists(cand)) {
-+    setenv("BLENDER_SYSTEM_RESOURCES", cand.c_str(), 0);
++#ifdef _WIN32
++  /* Development: data beside baku.dll. Release: bin/baku.dll and lib/5.3. */
++  if (!BLI_is_dir(cand.c_str())) {
++    cand = dir + "/../lib/" + ver;
++  }
++#endif
++  if (BLI_is_dir(cand.c_str())) {
++    BLI_setenv_if_new("BLENDER_SYSTEM_RESOURCES", cand.c_str());
 +  }
 +}
 +
@@ -3955,18 +4063,23 @@ index 00000000..12c3d2e8
 + * and a process without it would trim the shared cache to the driver's default size. */
 +static void ensure_gpu_cache_dirs()
 +{
-+  const char *xdg = std::getenv("XDG_CACHE_HOME");
++  const char *xdg = BLI_getenv("XDG_CACHE_HOME");
 +  if (!xdg || !xdg[0]) {
 +    return;
 +  }
 +  const std::string base(xdg);
 +  std::string optix_dir = base + "/optix";
 +  std::string cuda_dir = base + "/cuda";
++#ifdef _WIN32
++  BLI_dir_create_recursive(optix_dir.c_str());
++  BLI_dir_create_recursive(cuda_dir.c_str());
++#else
 +  mkdir(base.c_str(), 0700);
 +  mkdir(optix_dir.c_str(), 0700);
 +  mkdir(cuda_dir.c_str(), 0700);
-+  setenv("OPTIX_CACHE_PATH", optix_dir.c_str(), 0);
-+  setenv("CUDA_CACHE_PATH", cuda_dir.c_str(), 0);
++#endif
++  BLI_setenv_if_new("OPTIX_CACHE_PATH", optix_dir.c_str());
++  BLI_setenv_if_new("CUDA_CACHE_PATH", cuda_dir.c_str());
 +}
 +
 +struct RenderSettingsGuard {
@@ -5453,8 +5566,7 @@ index 00000000..12c3d2e8
 +    set_error("filepath is empty");
 +    return BA_ERR_INVALID_ARG;
 +  }
-+  struct stat st;
-+  if (stat(filepath, &st) != 0) {
++  if (!BLI_exists(filepath)) {
 +    set_error(std::string("Blend file not found: ") + filepath);
 +    return BA_ERR_NOT_FOUND;
 +  }
@@ -7849,7 +7961,7 @@ index 00000000..31f2d1b2
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..c09e80ee
+index 00000000..352297d0
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
 @@ -0,0 +1,2031 @@
@@ -7870,7 +7982,6 @@ index 00000000..c09e80ee
 +#include <map>
 +#include <set>
 +#include <string>
-+#include <sys/stat.h>
 +#include <vector>
 +
 +#include "MEM_guardedalloc.h"
@@ -7878,6 +7989,7 @@ index 00000000..c09e80ee
 +#include "BLI_listbase.hh"
 +#include "BLI_math_matrix.hh"
 +#include "BLI_math_matrix_c.hh"
++#include "BLI_fileops.hh"
 +#include "BLI_path_utils.hh"
 +#include "BLI_math_vector_c.hh"
 +#include "BLI_string.hh"
@@ -9867,8 +9979,8 @@ index 00000000..c09e80ee
 +  out->append_str("format", fmt);
 +  auto selected = out->append_array("selected_objects");
 +  for (const std::string &n : selected_names) selected->append_str(n);
-+  struct stat st;
-+  if (stat(path.c_str(), &st) == 0) {
++  BLI_stat_t st;
++  if (BLI_stat(path.c_str(), &st) == 0) {
 +    out->append_int("bytes", static_cast<int64_t>(st.st_size));
 +  }
 +  *out_json = dup_cstr(serialize_json_val(*out));
@@ -9886,7 +9998,7 @@ index 00000000..c09e80ee
 +}
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
-index 00000000..952dc5f1
+index 00000000..d3037770
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
 @@ -0,0 +1,612 @@
@@ -9904,12 +10016,12 @@ index 00000000..952dc5f1
 +
 +#include <algorithm>
 +#include <set>
-+#include <sys/stat.h>
 +
 +#include "MEM_guardedalloc.h"
 +
 +#include "BLI_map.hh"
 +#include "BLI_set.hh"
++#include "BLI_fileops.hh"
 +#include "BLI_path_utils.hh"
 +#include "BLI_string.hh"
 +#include "BLI_vector.hh"
@@ -10143,12 +10255,12 @@ index 00000000..952dc5f1
 +
 +bool file_present(const char *path, const char **r_reason)
 +{
-+  struct stat st;
-+  if (stat(path, &st) != 0) {
++  BLI_stat_t st;
++  if (BLI_stat(path, &st) != 0) {
 +    *r_reason = "file_not_found";
 +    return false;
 +  }
-+  if (!S_ISREG(st.st_mode) || st.st_size == 0) {
++  if (!BLI_is_file(path) || st.st_size == 0) {
 +    *r_reason = "not_a_file";
 +    return false;
 +  }
@@ -10645,10 +10757,10 @@ index 00000000..58f5073a
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_library.cc b/source/creator/ba_shim_library.cc
 new file mode 100644
-index 00000000..c25285e3
+index 00000000..b0892e54
 --- /dev/null
 +++ b/source/creator/ba_shim_library.cc
-@@ -0,0 +1,751 @@
+@@ -0,0 +1,752 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later */
 +
@@ -10664,7 +10776,7 @@ index 00000000..c25285e3
 +#include "ba_shim_internal.hh"
 +
 +#include <algorithm>
-+#include <sys/stat.h>
++#include <filesystem>
 +
 +#include "MEM_guardedalloc.h"
 +
@@ -10955,11 +11067,12 @@ index 00000000..c25285e3
 +  }
 +  /* As the link/append operators refuse it: the open file's own data-blocks are already here. */
 +  const char *blendfile_path = BKE_main_blendfile_path(bmain);
-+  struct stat st_open, st_lib;
++  /* The Windows CRT reports st_ino == 0 even for different files on the same drive. */
++  std::error_code ec;
 +  if (blendfile_path[0] &&
 +      (BLI_path_cmp_normalized(blendfile_path, path.c_str()) == 0 ||
-+       (stat(blendfile_path, &st_open) == 0 && stat(path.c_str(), &st_lib) == 0 &&
-+        st_open.st_dev == st_lib.st_dev && st_open.st_ino == st_lib.st_ino)))
++       std::filesystem::equivalent(
++           std::filesystem::u8path(blendfile_path), std::filesystem::u8path(path), ec)))
 +  {
 +    set_error("'" + path + "': cannot use current file as library");
 +    return BA_ERR_INVALID_ARG;

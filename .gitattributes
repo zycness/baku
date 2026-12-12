@@ -1,0 +1,3 @@
+# The patch hash identifies the exact native library on every host. A single
+# space in a unified diff represents a blank context line.
+patches/*.patch text eol=lf whitespace=-blank-at-eol
