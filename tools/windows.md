@@ -10,6 +10,7 @@ $env:BLENDER_SRC_ROOT = "$HOME\bsrc"
 $env:BAKU_LIB_DIR = "$HOME\opt\baku\lib"
 .\tools\build-blender.ps1 -Jobs 6
 $env:Path = "$env:BAKU_LIB_DIR;$env:Path"
+$env:BA_STOCK_BLENDER = "$env:BLENDER_SRC_ROOT\blender-portable\blender.exe"
 cargo build --locked --release -p ba-cli -p ba-daemon
 cargo test --locked --workspace
 cargo check --manifest-path tear/Cargo.toml --locked --all-targets
@@ -22,7 +23,8 @@ headers, applies the Baku patch, and runs a Release Ninja install. Use `-Configu
 to stop before compilation. Use a clean source tree when the patch changes. To reuse a
 checkout, set `BLENDER_DIR`, `BLENDER_LIBDIR` or `BLENDER_BUILD_DIR`. The official Blender
 Windows zip supplies CUDA and OptiX kernels; `PORTABLE_BLENDER_DIR` can point at an
-already verified Blender 5.3.0 distribution. Cycles CPU needs no NVIDIA driver.
+already verified Blender 5.3.0 distribution. Set `BA_STOCK_BLENDER` to its `blender.exe`
+for the stock comparison tests. Cycles CPU needs no NVIDIA driver.
 
 MSVC links `baku.lib`. During development use the PATH above so Cargo's test executables
 can load `baku.dll` and its dependencies. The release puts the DLLs next to `ba-daemon.exe`

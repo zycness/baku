@@ -101,11 +101,11 @@ Remove-Bundled $site @(
 )
 Remove-Bundled $addons @('rigify','hydra_storm','viewport_vr_preview','ui_translate','node_wrangler')
 
-# Only the CUDA and OptiX kernels from the SHA-256 verified official Windows distribution.
+# Keep the verified stock build for parity tests; install only its CUDA and OptiX kernels.
 $patterns = 'kernel_sm_*.cubin.zst','kernel_compute_*.ptx.zst','kernel_optix*.ptx.zst'
 $relative = '5.3/scripts/addons_core/cycles/lib'
 $portable = Location-Or $env:PORTABLE_BLENDER_DIR "$root\blender-portable"
-if (!$env:PORTABLE_BLENDER_DIR -and !(Test-Path "$portable/$relative")) {
+if (!$env:PORTABLE_BLENDER_DIR -and !(Test-Path "$portable/blender.exe")) {
     $zip = Join-Path $build 'blender-5.3.0-windows-x64.zip'
     try {
         Invoke-Checked curl.exe @('-fsSL', '--retry', '3', '-o', $zip,
@@ -114,8 +114,7 @@ if (!$env:PORTABLE_BLENDER_DIR -and !(Test-Path "$portable/$relative")) {
             throw 'Blender Windows distribution checksum mismatch'
         }
         New-Item -ItemType Directory -Force -Path $portable | Out-Null
-        $members = $patterns | ForEach-Object { "*/$relative/$_" }
-        Invoke-Checked tar.exe (@('-xf', $zip, '-C', $portable, '--strip-components', '1') + $members)
+        Invoke-Checked tar.exe @('-xf', $zip, '-C', $portable, '--strip-components', '1')
     } finally {
         if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
     }
