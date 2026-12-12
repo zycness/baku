@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const SESSION: &str = "teartest-eevee-cancel";
+
 /// Samples of the frame: long enough (tens of seconds here) that a cancel's latency is a small
 /// fraction of it, short enough to render once in full.
 const SAMPLES: u32 = 8193;
@@ -24,8 +27,9 @@ impl Drop for Tmp {
     }
 }
 
-/// Ends the test's daemon however the test went: session.shutdown, a bounded wait, then SIGKILL,
-/// and waits until the process is gone and reaped (the supervisor that spawned it reaps it).
+/// Ends the test's daemon however the test went: session.shutdown, a bounded wait, then SIGKILL
+/// (TerminateProcess on Windows), and waits until the process is gone (the supervisor that
+/// spawned it reaps it).
 struct Cleanup(SessionManager);
 
 impl Drop for Cleanup {
@@ -37,19 +41,14 @@ impl Drop for Cleanup {
             let _ = SessionClient::new(record.socket_path, record.token)
                 .call("session.shutdown", json!({}));
         }
-        let gone = |deadline: Instant| {
-            while Path::new(&format!("/proc/{pid}")).exists() {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            true
-        };
-        if !gone(Instant::now() + Duration::from_secs(30)) {
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let mut done = || common::process_gone(pid);
+        if !common::wait_for(Duration::from_secs(30), &mut done) {
+            let Ok(lock) = self.0.life_lock_path(SESSION) else {
+                return;
+            };
+            let _ = ba_supervisor::signal(&lock, ba_supervisor::liveness::KILL);
             assert!(
-                gone(Instant::now() + Duration::from_secs(30)),
+                common::wait_for(Duration::from_secs(30), &mut done),
                 "daemon {pid} survived SIGKILL or was not reaped"
             );
         }
@@ -65,9 +64,7 @@ fn call(client: &SessionClient, cmd: &str, params: Value) -> Value {
 #[test]
 #[ignore = "needs the GPU"]
 fn a_cancelled_eevee_render_stops_at_its_next_sample() {
-    let root = Path::new("/tmp").join(format!("ba-eevee-cancel-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("eevee-cancel");
     let tmp = Tmp(root);
     let config = tmp.0.join("config.json");
     std::fs::write(&config, json!({"gpu": true}).to_string()).unwrap();

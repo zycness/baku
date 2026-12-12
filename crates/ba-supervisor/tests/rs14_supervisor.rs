@@ -3,7 +3,10 @@
 //! All daemons here are a tiny in-process fake: the test binary re-executes
 //! itself with BA_FAKE_DAEMON=1 and serves the real ba_protocol framing, so the
 //! supervisor is exercised end-to-end without linking Blender or touching a GPU.
+//!
 
+use ba_protocol::platform::OwnerOnly;
+use ba_protocol::transport;
 use ba_supervisor::ba_protocol::error::ErrorBody;
 use ba_supervisor::ba_protocol::{
     CommandError, ErrorCode, Request, Response, read_frame, write_frame,
@@ -16,8 +19,8 @@ use ba_supervisor::{
 };
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -44,7 +47,9 @@ fn fake_daemon_entry() {
     // they are reparented once the test process is gone. A parent-death signal
     // is not usable here: the supervisor may spawn the daemon from a short-lived
     // helper thread, and PR_SET_PDEATHSIG tracks that thread, not the process.
+    #[cfg(unix)]
     let parent = unsafe { libc::getppid() };
+    #[cfg(unix)]
     if parent == 1 {
         std::process::exit(0);
     }
@@ -54,6 +59,7 @@ fn fake_daemon_entry() {
     let session_id = arg_value(&args, "--session").unwrap_or_else(|| "fake".to_string());
     let token = arg_value(&args, "--token");
     let idle = arg_value(&args, "--idle-timeout");
+    #[cfg(unix)]
     if std::env::var_os("BA_FAKE_STUBBORN").is_some() {
         // A daemon stuck in a long command: SIGTERM does nothing, only SIGKILL ends it.
         unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
@@ -80,6 +86,9 @@ fn fake_daemon_entry() {
     boot::enter(Stage::Lock);
     let runtime_root = resolve_runtime_root(None);
     let lock_path = life_lock_path(&runtime_root, &session_id);
+    #[cfg(windows)]
+    let bare: Option<fs::File> = None;
+    #[cfg(unix)]
     let bare = std::env::var_os("BA_FAKE_BARE_FLOCK").is_some().then(|| {
         use std::os::fd::AsRawFd;
         let file = fs::OpenOptions::new()
@@ -126,7 +135,8 @@ fn fake_daemon_entry() {
     }
     boot::enter(Stage::Socket);
     let _ = fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
+    let listener = transport::bind(Path::new(&socket)).expect("bind fake daemon socket");
+    #[cfg(unix)]
     let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
     listener
         .set_nonblocking(true)
@@ -136,11 +146,13 @@ fn fake_daemon_entry() {
     let objects = Arc::new(AtomicI64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
     while !shutdown.load(Ordering::SeqCst) {
+        #[cfg(unix)]
         if unsafe { libc::getppid() } != parent {
             break;
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
                 let objects = Arc::clone(&objects);
                 let shutdown = Arc::clone(&shutdown);
                 let session_id = session_id.clone();
@@ -155,6 +167,7 @@ fn fake_daemon_entry() {
             Err(_) => break,
         }
     }
+    drop(listener);
     // A clean exit, like ba-daemon's: socket, record, the session's snapshot dirs (the daemon
     // holds the lock, so every one is its own or a gone predecessor's), then the lock.
     let _ = fs::remove_file(&socket);
@@ -184,7 +197,7 @@ fn fake_daemon_entry() {
 }
 
 fn fake_handle(
-    mut stream: std::os::unix::net::UnixStream,
+    mut stream: transport::Stream,
     session_id: &str,
     token: Option<&str>,
     objects: &AtomicI64,
@@ -275,6 +288,7 @@ fn fake_handle(
             }
             // A child forked without exec (it shares the daemon's open files), then the
             // daemon dies; the child sleeps on and reports its pid first.
+            #[cfg(unix)]
             "test.fork_then_die" => {
                 let child = unsafe { libc::fork() };
                 if child == 0 {
@@ -352,8 +366,7 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let path = std::path::Path::new("/tmp").join(format!(
+        let path = transport::test_root().join(format!(
             "ba-rs14-{tag}-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
@@ -382,7 +395,7 @@ impl Drop for SessionCleanup {
         for status in self.manager.list_sessions() {
             let _ = self.manager.stop(&status.session_id);
             if let Ok(lock) = self.manager.life_lock_path(&status.session_id)
-                && let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL)
+                && let Ok(Signalled::Sent(_)) = signal(&lock, ba_supervisor::liveness::KILL)
             {
                 wait_gone(&lock, Instant::now() + Duration::from_secs(5));
             }
@@ -442,13 +455,16 @@ fn wait_dead(manager: &SessionManager, session_id: &str) {
 /// SIGKILL the session's daemon and wait until the kernel released its lock; returns its pid.
 fn sigkill(manager: &SessionManager, session_id: &str) -> u32 {
     let pid = holder(manager, session_id).expect("a running daemon");
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
+    let lock = manager.life_lock_path(session_id).unwrap();
+    assert!(matches!(
+        signal(&lock, ba_supervisor::liveness::KILL),
+        Ok(Signalled::Sent(_))
+    ));
     wait_dead(manager, session_id);
     pid
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
@@ -462,7 +478,7 @@ fn write_stale_record(manager: &SessionManager, record: &SessionRecord) {
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .owner_only()
         .open(path)
         .expect("write stale record");
     use std::io::Write as _;
@@ -489,6 +505,7 @@ fn session_lifecycle_and_registry() {
 
     let record_path = manager.record_path("alpha").unwrap();
     assert!(record_path.is_file());
+    #[cfg(unix)]
     assert_eq!(mode(&record_path), 0o600, "state JSON must be 0600");
     let record: SessionRecord =
         serde_json::from_slice(&fs::read(&record_path).unwrap()).expect("record json");
@@ -512,12 +529,16 @@ fn session_lifecycle_and_registry() {
     assert_eq!(status.status, SessionState::Running);
     assert_eq!(status.pid, Some(pid));
     assert!(status.socket_exists);
+    #[cfg(unix)]
     assert!(
         fs::metadata(&status.socket_path)
             .unwrap()
             .file_type()
             .is_socket()
     );
+    #[cfg(windows)]
+    assert!(transport::probe(&status.socket_path));
+    #[cfg(unix)]
     assert_eq!(mode(&status.socket_path), 0o600);
 
     assert!(manager2.stop("alpha").expect("stop"));
@@ -556,12 +577,15 @@ fn stale_state_is_cleaned_and_reused_pid_is_never_killed() {
     assert_eq!(client.ping().unwrap()["session_id"], "stale");
     assert!(holder(&manager, "stale").is_some());
     let fresh = manager.read_record("stale").expect("fresh record");
+    #[cfg(unix)]
     assert!(
         fs::metadata(&fresh.socket_path)
             .unwrap()
             .file_type()
             .is_socket()
     );
+    #[cfg(windows)]
+    assert!(transport::probe(&fresh.socket_path));
     assert!(manager.stop("stale").unwrap());
 
     // 2) A lock file naming a live foreign process (ourselves) that holds no lock: gone, and
@@ -690,7 +714,10 @@ fn orphan_socket_without_registry_is_replaced() {
 
     let client = manager.ensure_running("orphan").expect("start over orphan");
     assert_eq!(client.ping().unwrap()["session_id"], "orphan");
+    #[cfg(unix)]
     assert!(fs::metadata(&socket).unwrap().file_type().is_socket());
+    #[cfg(windows)]
+    assert!(transport::probe(&socket));
     assert!(manager.stop("orphan").unwrap());
 }
 
@@ -1063,15 +1090,14 @@ fn session_id_validation() {
 
 #[test]
 fn runtime_root_is_the_override_as_given_else_one_home_folder() {
-    assert_eq!(
-        resolve_runtime_root(Some(Path::new("/tmp/example"))),
-        PathBuf::from("/tmp/example")
-    );
+    let explicit = transport::test_root().join("example");
+    assert_eq!(resolve_runtime_root(Some(&explicit)), explicit);
     // Change the environment of a child only: sibling tests are spawning their own daemons.
     const CASE: &str = "BA_TEST_RUNTIME_CASE";
-    let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+    let home = ba_protocol::platform::home_dir().expect("home");
+    let override_dir = home.join("example-rt");
     match std::env::var(CASE).as_deref() {
-        Ok("override") => assert_eq!(resolve_runtime_root(None), PathBuf::from("/tmp/example-rt")),
+        Ok("override") => assert_eq!(resolve_runtime_root(None), override_dir),
         Ok("home") => assert_eq!(resolve_runtime_root(None), home.join(".baku")),
         _ => {
             for case in ["override", "home"] {
@@ -1082,7 +1108,7 @@ fn runtime_root_is_the_override_as_given_else_one_home_folder() {
                     .env("XDG_RUNTIME_DIR", "/tmp/elsewhere")
                     .env_remove("BAKU_RUNTIME_DIR");
                 if case == "override" {
-                    child.env("BAKU_RUNTIME_DIR", "/tmp/example-rt");
+                    child.env("BAKU_RUNTIME_DIR", &override_dir);
                 }
                 let out = child.output().unwrap();
                 assert!(out.status.success(), "{out:?}");
@@ -1103,18 +1129,21 @@ fn long_socket_paths_use_a_short_name_in_the_runtime_folder() {
     };
     let status = manager.start(&session).expect("start long path session");
     assert!(status.running);
-    let socket_len = std::os::unix::ffi::OsStrExt::as_bytes(status.socket_path.as_os_str()).len();
+    let socket_len = status.socket_path.as_os_str().as_encoded_bytes().len();
     assert!(
-        socket_len <= 100,
+        socket_len <= ba_supervisor::MAX_SOCKET_PATH_BYTES,
         "socket path too long: {socket_len} bytes"
     );
     assert_eq!(status.socket_path.parent(), Some(root.join("s").as_path()));
+    #[cfg(unix)]
     assert!(
         fs::metadata(&status.socket_path)
             .unwrap()
             .file_type()
             .is_socket()
     );
+    #[cfg(windows)]
+    assert!(transport::probe(&status.socket_path));
     assert_eq!(
         manager.call(&session, "session.ping", json!({})).unwrap()["pong"],
         true
@@ -1317,6 +1346,7 @@ fn real_daemon_cold_vs_warm_boot() {
     assert!(manager.stop("real").unwrap());
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_kill_never_signals_a_process_that_holds_no_lock() {
     let dir = TempDir::new("pid-reuse");
@@ -1391,6 +1421,7 @@ fn stop_waits_out_a_busy_daemon_and_signals_only_its_lock_holder() {
 /// A child the daemon forked without exec shares its open files, flocks included: the daemon's
 /// life lock must still be released when the daemon dies (LifeLock closes it in forked children).
 /// The planted bare flock shows what it guards against: the child keeps the session "alive".
+#[cfg(unix)]
 #[test]
 fn a_child_forked_without_exec_never_keeps_a_dead_daemons_lock() {
     for (bare, held_after) in [(false, false), (true, true)] {

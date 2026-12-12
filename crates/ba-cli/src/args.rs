@@ -330,12 +330,12 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
         ),
         "script" => concat!(
-            "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIR:DIR] [--root DIR]\n",
+            "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
             "                 [--timeout_ms N]\n\n",
             "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
             "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
             "relative imports resolve next to it and errors name it. --module_paths takes a\n",
-            "path list like BAKU_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
+            "path list separated by the platform's path separator (or a JSON array); relative\n",
             "paths are made absolute.\n"
         ),
         "guide" => {
@@ -429,8 +429,10 @@ fn path_value(key: &str, value: &str) -> Result<String, CliError> {
     }
     let list: Vec<String> = if value.trim_start().starts_with('[') {
         serde_json::from_str(value).map_err(|error| {
-            CliError::validation(format!("--module_paths: {error}"))
-                .with_hint("Pass a path list (a:b) or a JSON array of strings.")
+            let example = if cfg!(windows) { "a;b" } else { "a:b" };
+            CliError::validation(format!("--module_paths: {error}")).with_hint(format!(
+                "Pass a path list ({example}) or a JSON array of strings."
+            ))
         })?
     } else {
         std::env::split_paths(value)
@@ -445,14 +447,14 @@ fn path_value(key: &str, value: &str) -> Result<String, CliError> {
     Ok(serde_json::to_string(&list).unwrap_or_default())
 }
 
+/// `path` with `~` expanded and made absolute, without requiring it to exist. On Windows this
+/// resolves drive-relative names (`C:foo`), forward slashes and UNC paths as Windows does.
 fn absolute(path: &str) -> std::path::PathBuf {
     let path = ba_protocol::platform::expand_home(path);
     if path.is_absolute() {
         path
     } else {
-        std::env::current_dir()
-            .map(|dir| dir.join(&path))
-            .unwrap_or(path)
+        std::path::absolute(&path).unwrap_or(path)
     }
 }
 
@@ -492,7 +494,8 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned());
             check_conflict("socket", existing.as_deref(), &clean)?;
-            globals.socket = Some(PathBuf::from(clean));
+            // cmd.exe does not expand ~; the CLI does so every platform reads it alike.
+            globals.socket = Some(ba_protocol::platform::expand_home(&clean));
         }
         "token" => {
             check_conflict("token", globals.token.as_deref(), &value)?;
@@ -505,7 +508,7 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned());
             check_conflict("runtime-dir", existing.as_deref(), &clean)?;
-            globals.runtime_dir = Some(PathBuf::from(clean));
+            globals.runtime_dir = Some(ba_protocol::platform::expand_home(&clean));
         }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {
@@ -557,6 +560,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn parsed_for(argv: &[&str]) -> Parsed {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -713,22 +717,29 @@ mod tests {
         let file = path.to_string_lossy().to_string();
         let parsed = parsed_for(&["script", &file, "--timeout_ms", "50"]);
         let flag_first = parsed_for(&["script", "--background", &file]);
-        let with_paths = parsed_for(&["script", &file, "--module_paths", "/k1:rel/k2", "--root=r"]);
+        let path_list = std::env::join_paths(["k1", "rel/k2"]).unwrap();
+        let path_list = path_list.to_str().unwrap();
+        let with_paths = parsed_for(&["script", &file, "--module_paths", path_list, "--root=r"]);
         let path_flag = format!("--path={}", std::fs::canonicalize(&path).unwrap().display());
         std::fs::remove_file(&path).ok();
-        let cwd = std::env::current_dir().unwrap();
         match with_paths.invocation {
             Invocation::Run { args, .. } => {
-                assert_eq!(
-                    args[1..],
-                    [
-                        format!(
-                            "--module_paths={}",
-                            serde_json::json!(["/k1", cwd.join("rel/k2")])
-                        ),
-                        format!("--root={}", cwd.join("r").display()),
-                    ]
+                assert_eq!(args.len(), 3, "{args:?}");
+                assert_eq!(args[0], path_flag);
+                let modules: Vec<PathBuf> =
+                    serde_json::from_str(args[1].strip_prefix("--module_paths=").unwrap()).unwrap();
+                assert_eq!(modules.len(), 2, "{modules:?}");
+                // Component-wise: Windows normalises '/' to '\' in the absolute paths.
+                assert!(
+                    modules[0].is_absolute() && modules[0].ends_with("k1"),
+                    "{modules:?}"
                 );
+                assert!(
+                    modules[1].is_absolute() && modules[1].ends_with("rel/k2"),
+                    "{modules:?}"
+                );
+                let root = Path::new(args[2].strip_prefix("--root=").unwrap());
+                assert!(root.is_absolute() && root.ends_with("r"), "{root:?}");
             }
             other => panic!("expected script.run, got {other:?}"),
         }
@@ -753,5 +764,53 @@ mod tests {
             }
             other => panic!("expected script.run, got {other:?}"),
         }
+    }
+
+    /// Windows spellings are values, never flags: a drive letter starts with a letter, and a
+    /// backslash-separated path must not be split or normalised on a Unix host either.
+    #[test]
+    fn windows_style_paths_are_taken_whole() {
+        let socket = r"C:\Users\baku test\AppData\Local\baku\sessions\default.sock";
+        let parsed = parsed_for(&["--socket", socket, "--no-start", "session.ping"]);
+        assert_eq!(parsed.globals.socket.as_deref(), Some(Path::new(socket)));
+        assert!(parsed.globals.no_start);
+        let runtime = r"\\server\share\baku runtime";
+        let parsed = parsed_for(&["--runtime-dir", runtime, "session.info"]);
+        assert_eq!(
+            parsed.globals.runtime_dir.as_deref(),
+            Some(Path::new(runtime))
+        );
+    }
+
+    #[test]
+    fn home_relative_global_paths_are_expanded() {
+        let Some(home) = ba_protocol::platform::home_dir() else {
+            return;
+        };
+        let parsed = parsed_for(&["--runtime-dir", "~/rt", "session.info"]);
+        let runtime = home.join("rt");
+        assert_eq!(
+            parsed.globals.runtime_dir.as_deref(),
+            Some(runtime.as_path())
+        );
+        let parsed = parsed_for(&["--socket", "~/.baku/s.sock", "session.info"]);
+        let socket = home.join(".baku/s.sock");
+        assert_eq!(parsed.globals.socket.as_deref(), Some(socket.as_path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_module_path_lists_use_semicolons() {
+        let value = path_value("module_paths", r"C:\kit;D:\more").unwrap();
+        let paths: Vec<String> = serde_json::from_str(&value).unwrap();
+        assert_eq!(paths, [r"C:\kit", r"D:\more"].map(str::to_string).to_vec());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_paths_are_made_absolute() {
+        let path = absolute(r"C:shots\main.js");
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.to_string_lossy().ends_with(r"shots\main.js"));
     }
 }

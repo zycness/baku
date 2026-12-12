@@ -717,7 +717,7 @@ struct Mcp {
 
 impl Mcp {
     fn start(daemon: &Daemon) -> Result<Self, Failure> {
-        let bin = crate::harness::daemon::bin_dir()?.join("ba");
+        let bin = crate::harness::daemon::bin_tool("ba")?;
         let mut cmd = Command::new(&bin);
         cmd.arg("mcp")
             .arg("--session")
@@ -998,7 +998,7 @@ impl AppTest for Frontdoors {
             ));
         }
         let mcp = Mcp::start(&d)?;
-        let cli = crate::harness::daemon::bin_dir()?.join("ba");
+        let cli = crate::harness::daemon::bin_tool("ba")?;
         let token = d.token().map(str::to_string);
         // M-ALL-1 already covers the daemon's liveness from here on.
         d.ping()?;

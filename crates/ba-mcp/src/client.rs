@@ -1,7 +1,7 @@
 //! Daemon transport for the MCP server.
 //!
 //! The MCP layer is deliberately thin: every tool call becomes one
-//! length-prefixed JSON request on the session's Unix socket. Like the Python
+//! length-prefixed JSON request on the session's local socket. Like the Python
 //! M1 oracle, it attaches to an existing session when one is registered and can
 //! lazily start one otherwise.
 
@@ -12,7 +12,6 @@ use ba_supervisor::SessionManager;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const CODE_CONNECTION_ERROR: &str = "CONNECTION_ERROR";
@@ -605,13 +604,33 @@ pub fn validate_session_id(session_id: &str) -> Result<(), ClientError> {
 }
 
 fn check_socket_path(path: &Path) -> Result<(), ClientError> {
-    let len = path.as_os_str().as_bytes().len();
-    if len > 100 {
+    // Only the AF_UNIX transports have a path length limit; the check gives the caller a
+    // fix-oriented error before the platform's own terse one.
+    let max = transport::MAX_ENDPOINT_PATH_BYTES;
+    let len = path.as_os_str().as_encoded_bytes().len();
+    if len > max {
         return Err(ClientError::connection(format!(
-            "socket path is {len} bytes (Unix limit is ~108): {}",
+            "socket path is {len} bytes (the AF_UNIX limit is {max}): {}",
             path.display()
         ))
         .with_hint("Use a shorter runtime dir or pass BAKU_SOCKET to a short path."));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn af_unix_socket_paths_stay_under_the_limit() {
+        let max = transport::MAX_ENDPOINT_PATH_BYTES;
+        assert!(check_socket_path(Path::new(&"a".repeat(max))).is_ok());
+        let too_long = "a".repeat(max + 1);
+        let error = check_socket_path(Path::new(&too_long)).unwrap_err();
+        assert!(
+            error.message.contains(&format!("{} bytes", max + 1)),
+            "{error}"
+        );
+    }
 }

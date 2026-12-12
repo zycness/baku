@@ -1,4 +1,4 @@
-//! Persistent named sessions: 0600 registry, flock, auto-start, crash recovery,
+//! Persistent named sessions: private registry, session locks, auto-start, crash recovery,
 //! idle-timeout configuration and shared shader cache wiring (RS-14).
 //!
 //! The high-level flow is:
@@ -6,23 +6,25 @@
 //!   ensure_running(id) -> reuse healthy daemon, else start a detached one
 //!   call(id, cmd)      -> ensure + run; on a broken socket respawn, restore the
 //!                         last tracked snapshot and retry exactly once
-//!   stop(id)           -> graceful session.shutdown, then SIGTERM/KILL to the lock holder
+//!   stop(id)           -> graceful session.shutdown, then TERM/KILL (SIGTERM/SIGKILL on Unix,
+//!                         TerminateProcess on Windows) to the lock holder
 //!
-//! State lives in <runtime>/sessions/<id>.json (mode 0600), the daemon's life lock in
-//! <runtime>/sessions/<id>.lock (see `liveness`: a daemon runs exactly while that lock is held),
-//! sockets in <runtime>/sockets/<id>.sock (or <runtime>/s/<hash>.sock for long paths), logs in
-//! <runtime>/logs/<id>.log and the supervisors' serialization flocks in <runtime>/locks.
+//! State lives in <runtime>/sessions/<id>.json (mode 0600 on Unix, the user's ACL on Windows), the
+//! daemon's life lock in <runtime>/sessions/<id>.lock (see `liveness`: a daemon runs exactly while
+//! that lock is held), sockets in <runtime>/sockets/<id>.sock (or the shorter hashed
+//! <runtime>/s/<hash>.sock for a long session name), logs in <runtime>/logs/<id>.log and the
+//! supervisors' serialization locks in <runtime>/locks.
 
 use crate::boot;
 use crate::cache::ShaderCache;
 use crate::error::{Result, SupervisorError};
 use crate::liveness::{self, Liveness, Signalled, dir_owned, remove_unowned_dir};
 use crate::paths::{
-    MAX_SOCKET_PATH_BYTES, ensure_private_dir, resolve_runtime_root, runtime_fs_network,
+    check_socket_path, ensure_private_dir, resolve_runtime_root, runtime_fs_network,
     socket_path_for, validate_session_id,
 };
 use crate::process::FileLock;
-use ba_protocol::platform::scratch_dir_in;
+use ba_protocol::platform::{OwnerOnly, scratch_dir_in};
 use ba_protocol::transport::{self, Stream};
 use ba_protocol::{
     BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, SILENCE_LIMIT,
@@ -32,10 +34,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +45,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Session used by the CLI when no --session flag is given.
 pub const DEFAULT_SESSION: &str = "default";
+/// The daemon's executable name beside `ba` and on PATH (Windows adds `.exe`).
+const DAEMON_PROGRAM: &str = if cfg!(windows) {
+    "ba-daemon.exe"
+} else {
+    "ba-daemon"
+};
 /// How long stop() waits for a session to exit before it terminates what is left.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How often [`SessionManager::await_exit`] checks the lock, and pings the daemon.
@@ -163,7 +170,7 @@ pub struct SessionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<Value>,
     /// The network filesystem the runtime folder is on, when it is one (session liveness is a
-    /// flock there, which a network filesystem only emulates).
+    /// file lock there, which a network filesystem only emulates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_fs: Option<String>,
     /// What the daemon runs right now, from its `session.ping` `running` (a job's
@@ -408,13 +415,7 @@ impl SessionManager {
     pub fn socket_path(&self, session_id: &str) -> Result<PathBuf> {
         validate_session_id(session_id)?;
         let path = socket_path_for(&self.runtime_root, session_id);
-        if path.as_os_str().as_bytes().len() > MAX_SOCKET_PATH_BYTES {
-            return Err(SupervisorError::InvalidArgument(format!(
-                "the socket path {} is longer than {MAX_SOCKET_PATH_BYTES} bytes (the Unix socket limit): the runtime folder {} is too long; set BAKU_RUNTIME_DIR to a shorter folder",
-                path.display(),
-                self.runtime_root.display()
-            )));
-        }
+        check_socket_path(&path, &self.runtime_root)?;
         Ok(path)
     }
 
@@ -487,16 +488,17 @@ impl SessionManager {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .mode(0o600)
+                .owner_only()
                 .open(&tmp)
                 .map_err(|e| SupervisorError::io(format!("write {}", tmp.display()), e))?;
             file.write_all(&payload)
                 .and_then(|()| file.sync_all())
                 .map_err(|e| SupervisorError::io(format!("write {}", tmp.display()), e))?;
         }
-        std::fs::rename(&tmp, &path).map_err(|e| {
+        ba_protocol::platform::replace_file(&tmp, &path).map_err(|e| {
             SupervisorError::io(format!("rename {} -> {}", tmp.display(), path.display()), e)
         })?;
+        #[cfg(unix)]
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         Ok(())
     }
@@ -610,7 +612,7 @@ impl SessionManager {
     /// a tracked snapshot stay for recovery to restore.
     fn cleanup_files(&self, record: &SessionRecord, preserve_snapshots: bool) {
         if record.socket_path.exists() && self.socket_dir_allowed(&record.socket_path) {
-            let _ = std::fs::remove_file(&record.socket_path);
+            discard_socket(&record.socket_path);
         }
         self.remove_record(&record.session_id);
         let mut keep: Vec<PathBuf> = Vec::new();
@@ -680,12 +682,24 @@ impl SessionManager {
 
     fn resolve_daemon_program(&self) -> Result<PathBuf> {
         let mut searched = Vec::new();
-        if let Some(program) = &self.daemon.program {
+        let mut explicit = |program: &Path| {
             searched.push(program.display().to_string());
             if is_executable(program) {
-                return Ok(program.clone());
+                return Some(program.to_path_buf());
             }
-            return Err(SupervisorError::DaemonNotFound { searched });
+            // Match CreateProcess when an explicit path omits the .exe suffix.
+            #[cfg(windows)]
+            if program.extension().is_none() {
+                let candidate = program.with_extension("exe");
+                searched.push(candidate.display().to_string());
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            None
+        };
+        if let Some(program) = &self.daemon.program {
+            return explicit(program).ok_or(SupervisorError::DaemonNotFound { searched });
         }
         let env_daemon = std::env::var_os("BAKU_DAEMON_BIN").or_else(|| {
             let legacy = std::env::var_os("BA_DAEMON_BIN")?;
@@ -694,12 +708,11 @@ impl SessionManager {
             );
             Some(legacy)
         });
-        if let Some(value) = env_daemon {
-            let program = PathBuf::from(value);
-            searched.push(program.display().to_string());
-            if is_executable(&program) {
-                return Ok(program);
-            }
+        if let Some(program) = env_daemon
+            .as_deref()
+            .and_then(|path| explicit(Path::new(path)))
+        {
+            return Ok(program);
         }
         if let Ok(exe) = std::env::current_exe() {
             // Beside the binary itself: on macOS current_exe() is the path ba was started by, so a
@@ -713,7 +726,7 @@ impl SessionManager {
                 }
             }
             for dir in dirs {
-                let candidate = dir.join("ba-daemon");
+                let candidate = dir.join(DAEMON_PROGRAM);
                 searched.push(candidate.display().to_string());
                 if is_executable(&candidate) {
                     return Ok(candidate);
@@ -722,7 +735,7 @@ impl SessionManager {
         }
         if let Some(path) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path) {
-                let candidate = dir.join("ba-daemon");
+                let candidate = dir.join(DAEMON_PROGRAM);
                 searched.push(candidate.display().to_string());
                 if is_executable(&candidate) {
                     return Ok(candidate);
@@ -740,8 +753,8 @@ impl SessionManager {
     /// env: BAKU_TOKEN, BAKU_CACHE_DIR (the shared shader cache), BAKU_RUNTIME_DIR, BAKU_GPU (+ BAKU_GPU_REASON), BAKU_IDLE_SHUTDOWN_SECS,
     /// BAKU_SESSION.
     ///
-    /// The daemon must bind PATH with mode 0600, answer session.ping with
-    /// pong/session_id, implement session.info/session.shutdown, and use the
+    /// The daemon must bind PATH privately (mode 0600 on Unix, a user-only ACL on Windows), answer
+    /// session.ping with pong/session_id, implement session.info/session.shutdown, and use the
     /// idle timeout to release VRAM. It must NOT initialise the GPU unless
     /// --init-gpu is passed (the GPU is reserved for training by default).
     fn spawn_daemon(
@@ -764,13 +777,13 @@ impl SessionManager {
             })?;
         }
         if socket_path.exists() {
-            let _ = std::fs::remove_file(socket_path);
+            discard_socket(socket_path);
         }
 
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .mode(0o600)
+            .owner_only()
             .open(log_file)
             .map_err(|e| {
                 SupervisorError::io(format!("open daemon log {}", log_file.display()), e)
@@ -818,14 +831,7 @@ impl SessionManager {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        detach(&mut command);
 
         let mut child = command
             .spawn()
@@ -887,7 +893,7 @@ impl SessionManager {
             }
         }
 
-        let token = random_token();
+        let token = random_token()?;
         let socket_path = self.socket_path(session_id)?;
         let log_file = self.log_path(session_id)?;
         self.spawn_daemon(session_id, &token, &socket_path, &log_file)?;
@@ -1036,7 +1042,7 @@ impl SessionManager {
             // Nobody holds the session, so nothing owns a socket file left at its path.
             let socket_path = self.socket_path(session_id)?;
             if socket_path.exists() {
-                let _ = std::fs::remove_file(&socket_path);
+                discard_socket(&socket_path);
             }
             // A listing prunes a crashed daemon's record; its snapshots are still in
             // the scratch folder under <session>-<pid>, so adopt them and recover as if the record
@@ -1192,8 +1198,8 @@ impl SessionManager {
     /// Stop a session and wait until its daemon has exited (its lock is released), by
     /// [`ExitRule::WhileStopping`]: the daemon cancels what it runs and is waited for while it
     /// winds that down. With `kill`, a daemon that still holds the lock when the wait gives up gets
-    /// SIGTERM, then SIGKILL. A daemon that is still exiting keeps its record, so the next stop
-    /// finds and waits for it again.
+    /// SIGTERM, then SIGKILL on Unix (TerminateProcess on Windows). A daemon that is still exiting
+    /// keeps its record, so the next stop finds and waits for it again.
     pub fn stop_with(&self, session_id: &str, kill: bool) -> Result<StopOutcome> {
         validate_session_id(session_id)?;
         let _lock = self.lock(session_id)?;
@@ -1231,8 +1237,8 @@ impl SessionManager {
     }
 
     /// Ask the session's daemon to exit and wait until its lock is released, by `rule`; with
-    /// `kill`, signal the lock holder (SIGTERM, then SIGKILL) if it still holds it. Never signals
-    /// anything but the process holding the lock.
+    /// `kill`, signal the lock holder (SIGTERM, then SIGKILL on Unix; TerminateProcess on Windows)
+    /// if it still holds it. Never signals anything but the process holding the lock.
     fn end_daemon(
         &self,
         session_id: &str,
@@ -1269,8 +1275,8 @@ impl SessionManager {
             }
         }
         for (sig, grace) in [
-            (libc::SIGTERM, Duration::from_secs(3)),
-            (libc::SIGKILL, Duration::from_secs(2)),
+            (liveness::TERM, Duration::from_secs(3)),
+            (liveness::KILL, Duration::from_secs(2)),
         ] {
             if let Ok(Signalled::Gone) = liveness::signal(&lock, sig) {
                 wait.exited = true;
@@ -1449,7 +1455,7 @@ impl SessionManager {
             return;
         }
         if record.socket_path.exists() && self.socket_dir_allowed(&record.socket_path) {
-            let _ = std::fs::remove_file(&record.socket_path);
+            discard_socket(&record.socket_path);
         }
         self.remove_record(session_id);
     }
@@ -1614,7 +1620,7 @@ pub fn not_exited(session_id: &str, pid: Option<u32>, wait: &ExitWait) -> Value 
         "reason": wait.reason,
         "running": wait.running,
         "action": format!(
-            "ba daemon stop --session {session_id} --kill (SIGTERM, then SIGKILL; ends what it runs)"
+            "ba daemon stop --session {session_id} --kill (ends what it runs)"
         ),
     })
 }
@@ -1727,29 +1733,51 @@ fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    #[cfg(unix)]
+    {
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
-fn random_token() -> String {
+/// Remove a socket or endpoint file, whichever the transport uses. Missing files are fine.
+fn discard_socket(path: &Path) {
+    let _ = transport::remove_endpoint(path);
+}
+
+/// Start the daemon detached from the supervisor: in its own session on Unix, in no console and
+/// its own process group on Windows, so it outlives the CLI and a Ctrl+C on the terminal.
+#[cfg(unix)]
+fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: setsid(2) is async-signal-safe and the only action in the child before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+fn random_token() -> Result<String> {
     let mut bytes = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
-        && file.read_exact(&mut bytes).is_ok()
-    {
-        return hex(&bytes);
-    }
-    let mut seed = now_unix().to_bits()
-        ^ u64::from(std::process::id())
-        ^ UNIQUE
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for chunk in bytes.chunks_mut(8) {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let raw = seed.to_le_bytes();
-        chunk.copy_from_slice(&raw[..chunk.len()]);
-    }
-    hex(&bytes)
+    getrandom::fill(&mut bytes)
+        .map_err(|e| SupervisorError::Internal(format!("cannot generate session token: {e}")))?;
+    Ok(hex(&bytes))
 }
 
 fn hex(bytes: &[u8]) -> String {

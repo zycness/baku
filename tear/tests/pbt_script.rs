@@ -60,6 +60,7 @@ fn p_scr_1_import_confine_enforces_roots() {
     let outside_file = sibling.join("secret.js");
     fs::write(&outside_file, "export const s = 1;\n").unwrap();
 
+    #[cfg(unix)]
     let escape_link = root.join("link_out.js");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();

@@ -5,12 +5,14 @@
 
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const SCENE: &str = r#"
@@ -66,16 +68,11 @@ fn stock_render(stock: &Path, blend: &Path, prefix: &Path) {
 
 #[test]
 fn scene_simplify_renders_like_stock_blender() {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {}",
-        stock.display()
-    );
+    let stock = support::stock_blender().unwrap_or_else(|| {
+        panic!(
+            "stock Blender not found (set BA_STOCK_BLENDER or install it at ~/opt/blender/blender)"
+        )
+    });
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

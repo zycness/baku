@@ -12,6 +12,7 @@ fn ba(dir: &Path, runtime: &Path, session: &str, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("BAKU_SESSION", session)
         .env("HOME", runtime)
+        .env("USERPROFILE", runtime)
         .env("BAKU_CONFIG", runtime.join("config.json"))
         .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", runtime)
@@ -22,8 +23,8 @@ fn ba(dir: &Path, runtime: &Path, session: &str, args: &[&str]) -> Output {
 
 #[test]
 fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let base = std::path::Path::new("/tmp").join(format!("ba-script-file-{}", std::process::id()));
+    let base =
+        ba_protocol::transport::test_root().join(format!("ba-script-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (prod, kit, runtime) = (base.join("prod"), base.join("kit"), base.join("rt"));
     for dir in [&prod.join("lib"), &kit, &runtime] {
@@ -40,6 +41,9 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
     let session = format!("script-file-{}", std::process::id());
 
     // Relative FILE, relative --module_paths (a path list): both resolved in the CLI's directory.
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let with_a_missing_dir =
+        format!("kit{separator}does-not-matter-if-empty-entries{separator}{separator}");
     let out = ba(
         &base,
         &runtime,
@@ -48,7 +52,7 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
             "script",
             "prod/main.js",
             "--module_paths",
-            "kit:does-not-matter-if-empty-entries::",
+            &with_a_missing_dir,
         ],
     );
     let stdout = String::from_utf8_lossy(&out.stdout);

@@ -179,10 +179,10 @@ fn compares_with_a_reference(eng: &BlenderEngine) {
     let run = ok!(
         "script.run",
         json!({"code": format!(
-            "const r = await ba.render.frame({{path: '{}', reference: '{}'}});\n\
+            "const r = await ba.render.frame({{path: {:?}, reference: {:?}}});\n\
              return r.reference.global.shift_px;",
-            dir.join("round.png").display(),
-            target.display()
+            dir.join("round.png"),
+            target
         )}),
     );
     assert_eq!(run["result"], shift.clone(), "{run}");

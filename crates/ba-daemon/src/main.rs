@@ -6,7 +6,7 @@
 //! lazily, so an idle daemon holds no VRAM.
 
 use ba_daemon::ServerOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn parse_bool(raw: &str) -> bool {
@@ -23,7 +23,7 @@ fn usage() {
          Usage: ba-daemon [OPTIONS]\n\
          \n\
          Options:\n\
-           --socket PATH            Unix socket to listen on (default: <runtime folder>/sockets/<session>.sock)\n\
+           --socket PATH            Local socket to listen on (default: <runtime folder>/sockets/<session>.sock)\n\
            --session NAME           Session id reported by session.info (default 'default')\n\
            --token TOKEN            Required request token (or BAKU_TOKEN)\n\
            --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
@@ -32,7 +32,7 @@ fn usage() {
            --no-gpu                 Force GPU-free mode\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
            --no-idle                Disable idle shutdown\n\
-           --config PATH            Config file to load/persist (default $XDG_CONFIG_HOME)\n\
+           --config PATH            Config file to load/persist (default: the platform config folder)\n\
            --max-jobs N             Finished jobs kept for job.list (default 256)\n\
            --log-level LEVEL        trace|debug|info|warn|error\n\
            -h, --help               Show this help\n",
@@ -195,16 +195,16 @@ fn main() {
     trim_shader_cache(&shader_cache, config.shader_cache_size);
 
     // Blender's session temp dir (bpy.app.tempdir): BKE_tempdir_init makes it in $TMPDIR when the
-    // preferences name no temp dir. Point TMPDIR at this daemon's own session dir in the runtime
-    // folder's scratch, never /tmp: a daemon killed without teardown leaves it where the session's
-    // scratch cleanup removes it. Child processes (shader compilers) inherit it.
-    // serve_session_with makes the dir, owned, before Blender starts.
+    // preferences name no temp dir. Point the platform's temp variables at this daemon's own
+    // session dir in the runtime folder's scratch, never the system temp folder: a daemon killed
+    // without teardown leaves it where the session's scratch cleanup removes it. Child processes
+    // (shader compilers) inherit them. serve_session_with makes the dir, owned, before Blender
+    // starts.
     let session_dir = ba_commands::state::session_dir(
         &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
         &opts.session_id,
     );
-    // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
-    unsafe { std::env::set_var("TMPDIR", &session_dir) };
+    point_temp_at(&session_dir);
 
     let served = ba_daemon::serve_session_with(opts);
     // What this daemon compiled counts against the bound too.
@@ -212,6 +212,18 @@ fn main() {
     if let Err(error) = served {
         eprintln!("daemon error: {}", error);
         std::process::exit(1);
+    }
+}
+
+/// Point the temp variables Blender reads at `dir`: `TMPDIR` on Unix, and on Windows `TMP`
+/// and `TEMP`, which the CRT and Blender read there.
+fn point_temp_at(dir: &Path) {
+    // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
+    unsafe { std::env::set_var("TMPDIR", dir) };
+    #[cfg(windows)]
+    for name in ["TMP", "TEMP"] {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, dir) };
     }
 }
 

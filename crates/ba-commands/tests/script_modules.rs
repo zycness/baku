@@ -154,10 +154,7 @@ fn import_chain_errors_cache_and_isolation() {
                 "import {{ x }} from '../{}/x.js';\nreturn x;",
                 outside.file_name().unwrap().to_string_lossy()
             ),
-            format!(
-                "import {{ x }} from '{}';\nreturn x;",
-                outside.join("x.js").display()
-            ),
+            format!("import {{ x }} from {:?};\nreturn x;", outside.join("x.js")),
         ] {
             let err = s.run(&root, &code).unwrap_err();
             assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{code}: {err:?}");

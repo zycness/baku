@@ -12,6 +12,7 @@ ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+getrandom = { workspace = true }
 libc = { workspace = true }
 # Without default features: their serde_json preserve_order would change every crate's JSON maps,
 # and the ICU locale data stays out.
@@ -27,3 +28,6 @@ script = ["dep:psychoscript", "dep:psychoscript-std"]
 ba-mcp = { path = "../ba-mcp" }
 base64 = { workspace = true }
 image = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }

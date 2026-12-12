@@ -39,7 +39,10 @@ use ba_supervisor::{
     resolve_runtime_root, signal, socket_path_for, validate_session_id, wait_gone,
 };
 use serde_json::json;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
@@ -48,6 +51,10 @@ use std::time::{Duration, Instant};
 use tear_host::{Failure, HostCtx};
 
 pub const SESSION_PREFIX: &str = "teartest-";
+
+/// The signal that ends a daemon without cleanup in crash tests. Windows has no signals:
+/// `ba_supervisor::signal` terminates the lock holder there instead.
+pub const SIGKILL: i32 = ba_supervisor::liveness::KILL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -116,6 +123,74 @@ pub fn bin_dir() -> Result<PathBuf, Failure> {
                 "BA_TEAR_BIN_DIR is unset: run through tear/run.sh",
             )
         })
+}
+
+/// One of the run's binaries (`ba`, `ba-daemon`, `ba-tear`) with the platform's executable
+/// suffix.
+pub fn bin_tool(name: &str) -> Result<PathBuf, Failure> {
+    Ok(bin_dir()?.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// Whether process `pid` exists. On Unix a signal 0 checks it; on Windows a process whose handle
+/// can be opened and has not signalled is still running.
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(2) with signal 0 only checks for the process.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        win::alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Whether the endpoint is there now: its socket file exists (Unix and Windows AF_UNIX both create
+/// one), or something accepts connections at the path.
+pub fn endpoint_present(endpoint: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        endpoint.exists()
+    }
+    #[cfg(not(unix))]
+    {
+        endpoint.exists() || ba_protocol::transport::probe(endpoint)
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub fn alive(pid: u32) -> bool {
+        // SAFETY: a plain Win32 lookup of a process handle; it is closed below.
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let state = WaitForSingleObject(handle, 0);
+            CloseHandle(handle);
+            state == WAIT_TIMEOUT
+        }
+    }
 }
 
 /// True when the run may start GPU daemons (tear/run.sh --gpu).
@@ -289,8 +364,16 @@ fn kernels_state(pong: &serde_json::Value) -> Result<Option<&'static str>, Failu
 }
 /// Where trial folders live: short and fixed (test scaffolding, never ba runtime state).
 fn trials_base() -> PathBuf {
-    // SAFETY: geteuid has no preconditions.
-    PathBuf::from(format!("/tmp/ba-tear-{}", unsafe { libc::geteuid() }))
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        PathBuf::from(format!("/tmp/ba-tear-{}", unsafe { libc::geteuid() }))
+    }
+    #[cfg(not(unix))]
+    {
+        // The system temp dir is already per-user on Windows.
+        std::env::temp_dir().join("ba-tear")
+    }
 }
 
 /// The write end of the watchdog's pipe: open exactly as long as this process lives.
@@ -307,13 +390,21 @@ pub fn start_trial_watchdog() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let spawned = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("--trial-watchdog")
         .stdin(reader)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        // Its own process group, so a console Ctrl+C to the host's group misses it.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    let spawned = command.spawn();
     if spawned.is_ok() {
         let _ = WATCHDOG.set(writer);
     }
@@ -425,21 +516,17 @@ impl Trials {
 /// The lock at `path`, created if missing, when it is free: `Ok(None)` while someone holds it.
 /// A lock taken on a file a releaser unlinked meanwhile doesn't count: try again.
 fn lock_free(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
     loop {
         let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
             .read(true)
             .write(true)
+            .create(true)
+            .truncate(false)
             .open(path)?;
-        // SAFETY: flock(2) on a descriptor we own.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = std::io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::EWOULDBLOCK) => Ok(None),
-                _ => Err(error),
-            };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
         if ba_supervisor::liveness::locked_at(&file, path) {
             return Ok(Some(file));
@@ -494,8 +581,9 @@ impl Drop for TrialDir {
 /// SIGKILLs the holder of life lock `lock` and waits until it has exited or let the lock go,
 /// however long its exit takes (a loaded machine can take seconds to tear a Blender process
 /// down; SIGKILL can't be refused, so the wait ends). Returns the pid it killed.
+#[cfg(target_os = "linux")]
 fn kill_and_wait(lock: &Path) -> Option<u32> {
-    let Ok(Signalled::Sent(holder)) = signal(lock, libc::SIGKILL) else {
+    let Ok(Signalled::Sent(holder)) = signal(lock, SIGKILL) else {
         return None;
     };
     // SAFETY: pidfd_open on an integer; the fd is closed below.
@@ -520,9 +608,41 @@ fn kill_and_wait(lock: &Path) -> Option<u32> {
     Some(holder.pid)
 }
 
+/// [`kill_and_wait`] on Windows: terminate the lock's holder (the supervisor's signal is a
+/// verified `TerminateProcess` there) and wait for the kernel to release the lock, however long a
+/// Blender process takes to go.
+#[cfg(not(target_os = "linux"))]
+fn kill_and_wait(lock: &Path) -> Option<u32> {
+    let Ok(Signalled::Sent(holder)) = signal(lock, SIGKILL) else {
+        return None;
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while probe(lock).is_alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Some(holder.pid)
+}
+
+/// Remove a trial folder, giving a just-terminated daemon on Windows a moment to close its
+/// socket, lock and files (Windows refuses to delete files still open without FILE_SHARE_DELETE).
+fn remove_trial_dir(dir: &Path) {
+    #[cfg(windows)]
+    {
+        for _ in 0..50 {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
     if !stop_first {
-        let _ = std::fs::remove_dir_all(dir);
+        remove_trial_dir(dir);
     }
     let sessions = dir.join("rt").join("sessions");
     for entry in std::fs::read_dir(&sessions).into_iter().flatten().flatten() {
@@ -540,7 +660,7 @@ fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
             return false;
         }
     }
-    let _ = std::fs::remove_dir_all(dir);
+    remove_trial_dir(dir);
     true
 }
 
@@ -586,7 +706,7 @@ impl Daemon {
                 "a GPU daemon was asked for without BA_TEAR_GPU=1 (tear/run.sh --gpu)",
             ));
         }
-        let bin = bin_dir()?.join("ba-daemon");
+        let bin = bin_tool("ba-daemon")?;
         let trial = trial_dir(ctx, &opts.name)?;
         let dir = trial.path().to_path_buf();
         let runtime_root = resolve_runtime_root(Some(&dir.join("rt")));
@@ -596,10 +716,12 @@ impl Daemon {
         for sub in ["config", "data", "state", "run", "cache"] {
             std::fs::create_dir_all(xdg.join(sub)).map_err(|e| fail(e.to_string()))?;
         }
-        let _ = std::fs::set_permissions(
-            xdg.join("run"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(xdg.join("run"), std::fs::Permissions::from_mode(0o700));
+        }
         let cache = if opts.gpu {
             ShaderCache::resolve(&BaConfig::default(), &ba_protocol::platform::runtime_dir()).root
         } else {
@@ -612,6 +734,13 @@ impl Daemon {
             ("XDG_STATE_HOME", xdg.join("state")),
             ("XDG_RUNTIME_DIR", xdg.join("run")),
         ];
+        // Windows resolves its config and state folders from these, not the XDG ones.
+        #[cfg(windows)]
+        {
+            env.push(("BAKU_STATE_DIR", xdg.join("state")));
+            env.push(("APPDATA", xdg.join("config")));
+            env.push(("LOCALAPPDATA", xdg.join("state")));
+        }
         if opts.gpu {
             // The run's own slots: a render queues only behind the run's other renders.
             env.push(("BAKU_GPU_SLOT_PREFIX", run_gpu_slot_prefix()?));
@@ -709,7 +838,7 @@ impl Daemon {
             .ok_or_else(|| fail("no daemon was spawned"))?;
         // The log was created empty for this daemon.
         ba_supervisor::boot::wait_ready(child, &self.log, 0, SILENCE_LIMIT, || {
-            socket.exists()
+            endpoint_present(&socket)
                 && Client::connect(&socket, token.clone())
                     .and_then(|mut c| c.call("session.ping", json!({})))
                     .is_ok_and(|r| r.is_ok())
@@ -826,7 +955,8 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sends `sig` to the process holding the session's life lock. For crash tests.
+    /// Sends `sig` to the process holding the session's life lock. For crash tests. Windows has
+    /// no signals: `ba_supervisor::signal` terminates the holder instead.
     pub fn signal(&self, sig: i32) -> bool {
         matches!(signal(&self.lock, sig), Ok(Signalled::Sent(_)))
     }
@@ -889,7 +1019,7 @@ impl Daemon {
                 format!("{} survives a clean exit", self.lock.display()),
             ));
         }
-        if self.socket.exists() {
+        if endpoint_present(&self.socket) {
             out.push(("socket", format!("{} still exists", self.socket.display())));
         }
         if let Some(m) = &self.manager {
@@ -939,17 +1069,14 @@ impl Daemon {
 }
 
 fn lock_held(path: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(f) = std::fs::OpenOptions::new()
+    let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
     else {
         return false;
     };
-    // SAFETY: flock on a file we own; the lock (if taken) is released when f drops.
-    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    rc != 0
+    file.try_lock().is_err()
 }
 
 impl Drop for Daemon {
@@ -960,8 +1087,8 @@ impl Drop for Daemon {
             cleaned.push(format!("killed pid {pid}"));
         }
         self.reap(Duration::ZERO);
-        if self.socket.exists() {
-            let _ = std::fs::remove_file(&self.socket);
+        if endpoint_present(&self.socket) {
+            let _ = ba_protocol::transport::remove_endpoint(&self.socket);
             cleaned.push("socket".into());
         }
         let base = self.scratch();
@@ -1051,7 +1178,7 @@ mod tests {
         }
         let ctx = ctx_in("kernels-dead", 7);
         let mut d = Daemon::start(&ctx, DaemonOpts::direct("harness-kernels-dead")).unwrap();
-        assert!(d.signal(libc::SIGKILL));
+        assert!(d.signal(SIGKILL));
         wait_gone(d.life_lock(), Instant::now() + Duration::from_secs(10));
         let started = Instant::now();
         let error = wait_kernels(&mut d).unwrap_err();
@@ -1062,7 +1189,10 @@ mod tests {
     fn have_bins() -> bool {
         if std::env::var_os("BA_TEAR_BIN_DIR").is_none() {
             let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/release");
-            if !release.join("ba-daemon").exists() {
+            if !release
+                .join(format!("ba-daemon{}", std::env::consts::EXE_SUFFIX))
+                .exists()
+            {
                 eprintln!(
                     "skipping: no ba-daemon (build it with cargo build --release -p ba-daemon)"
                 );
@@ -1096,7 +1226,7 @@ mod tests {
             return;
         }
         let mut d = Daemon::start(&ctx(2), DaemonOpts::direct("harness-kill")).unwrap();
-        assert!(d.signal(libc::SIGKILL));
+        assert!(d.signal(SIGKILL));
         assert!(wait_gone(
             d.life_lock(),
             Instant::now() + Duration::from_secs(5)
@@ -1109,22 +1239,32 @@ mod tests {
         assert_eq!(c.name.as_deref(), Some("M-ALL-1@connect"));
     }
 
-    /// Whether `pid` is a zombie child of this process: exited and never waited for.
+    /// Whether `pid` is a zombie child of this process: exited and never waited for. Linux only:
+    /// the state lives in /proc, and Windows keeps no zombie children.
     fn zombie_child(pid: u32) -> bool {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        // pid (comm) state ppid ...: comm may hold spaces, so read after its closing paren.
-        let rest = &stat[stat.rfind(')').map_or(0, |i| i + 2)..];
-        let mut fields = rest.split_whitespace();
-        let state = fields.next();
-        let ppid = fields.next().and_then(|p| p.parse::<u32>().ok());
-        state == Some("Z") && ppid == Some(std::process::id())
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            // pid (comm) state ppid ...: comm may hold spaces, so read after its closing paren.
+            let rest = &stat[stat.rfind(')').map_or(0, |i| i + 2)..];
+            let mut fields = rest.split_whitespace();
+            let state = fields.next();
+            let ppid = fields.next().and_then(|p| p.parse::<u32>().ok());
+            state == Some("Z") && ppid == Some(std::process::id())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            false
+        }
     }
 
     /// Every way a trial's direct daemon ends (finished cleanly, SIGKILLed then finished, dropped
     /// without finishing, as a failing trial does) leaves no zombie: tear reaps each child as it
-    /// is done with it, not when it exits.
+    /// is done with it, not when it exits. Zombies are a Unix concept.
+    #[cfg(unix)]
     #[test]
     fn ended_daemons_leave_no_zombie_children() {
         if !have_bins() {
@@ -1140,7 +1280,7 @@ mod tests {
                 Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&format!("{name}-k")))
                     .unwrap();
             pids.push(killed.pid());
-            assert!(killed.signal(libc::SIGKILL));
+            assert!(killed.signal(SIGKILL));
             let _ = killed.finish();
             let dropped =
                 Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&format!("{name}-d")))
@@ -1158,6 +1298,7 @@ mod tests {
     /// A daemon is stopped before its trial folder goes: SIGKILLed while its runtime folder is
     /// still there, then the folder is gone. The planted order (the folder first) leaves it to
     /// find its lock file gone and exit on its own (code 3), which this tells apart.
+    #[cfg(unix)]
     #[test]
     fn a_trial_dir_goes_only_after_its_daemons_are_stopped() {
         use std::os::unix::process::ExitStatusExt;
@@ -1245,11 +1386,7 @@ mod tests {
         if !have_bins() {
             return;
         }
-        let Some(tear) = bin_dir()
-            .ok()
-            .map(|dir| dir.join("ba-tear"))
-            .filter(|bin| bin.exists())
-        else {
+        let Some(tear) = bin_tool("ba-tear").ok().filter(|bin| bin.exists()) else {
             eprintln!("skipping: no ba-tear binary (tear/run.sh builds it)");
             return;
         };

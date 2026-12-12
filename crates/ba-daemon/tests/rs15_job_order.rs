@@ -18,34 +18,27 @@ use ba_spec::SpecRegistry;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
 
 const TOKEN: &str = "teartest-fix-actor-sync-after-queued-token";
 const SESSION: &str = "teartest-fix-actor-sync-after-queued";
 
 fn temp_root() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let dir =
-        std::path::Path::new("/tmp").join(format!("ba-job-order-{}-{}", std::process::id(), nanos));
-    fs::create_dir_all(&dir).expect("create temp root");
-    dir
+    common::root("job-order")
 }
 
 struct Client {
-    stream: UnixStream,
+    stream: ba_protocol::transport::Stream,
     next_id: u64,
 }
 
 impl Client {
     fn connect(socket: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = ba_protocol::transport::connect(socket)?;
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         Ok(Self { stream, next_id: 0 })

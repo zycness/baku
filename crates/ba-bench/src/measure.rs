@@ -358,7 +358,7 @@ pub fn measure_cycles(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) 
     }
 }
 
-/// CPU-only transport cost: a full JSON request/response round trip over a Unix
+/// CPU-only transport cost: a full JSON request/response round trip over a local
 /// socket, exactly the framing the `ba` CLI and `ba-daemon` use. Process
 /// startup is measured by the RS-16 CLI tests.
 pub fn measure_ipc(repeat: usize, report: &mut Report) {
@@ -441,8 +441,9 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
         ));
         return;
     };
-    let ba_bin = bin_dir.join("ba");
-    let daemon_bin = bin_dir.join("ba-daemon");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let ba_bin = bin_dir.join(format!("ba{suffix}"));
+    let daemon_bin = bin_dir.join(format!("ba-daemon{suffix}"));
     if !ba_bin.is_file() || !daemon_bin.is_file() {
         report.add(Metric::skipped(
             "ipc",
@@ -500,7 +501,7 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
 
     let runs = repeat.clamp(10, 30);
 
-    // 1. Fresh Unix socket connect + session.ping + close against the real warm daemon.
+    // 1. Fresh local socket connect + session.ping + close against the real warm daemon.
     if let Some(sock) = &sock_path {
         let mut conn_samples = Vec::with_capacity(runs);
         let req = Request {

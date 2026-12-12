@@ -121,7 +121,7 @@ scene.render.fps = 30;
 scene.frame_start = 2;
 scene.frame_end = 30;
 scene.render.image_settings.file_format = "OPEN_EXR";
-scene.render.filepath = "/tmp/ba-overview/";
+scene.render.filepath = params.output;
 
 // A two-deep collection tree; Hero lives in the inner collection only.
 const outer = D.collections.new("Outer");
@@ -144,8 +144,12 @@ fn overview_reports_every_class_the_scene_has() {
                 .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
                 .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
         };
+        let output = std::env::temp_dir().join("ba-overview");
         ok("session.reset", json!({}));
-        ok("script.run", json!({"code": BUILD}));
+        ok(
+            "script.run",
+            json!({"code": BUILD, "params": {"output": output.to_string_lossy()}}),
+        );
 
         let overview = ok("scene.inspect", json!({}));
         // The overview is the structure, not the rows; more says what it left out and how.
@@ -164,7 +168,11 @@ fn overview_reports_every_class_the_scene_has() {
         assert_eq!(overview["frame_start"], 2);
         assert_eq!(overview["frame_end"], 30);
         assert_eq!(overview["output"]["format"], "OPEN_EXR");
-        assert_eq!(overview["output"]["path"], "/tmp/ba-overview/");
+        assert_eq!(
+            overview["output"]["path"],
+            json!(output.to_string_lossy()),
+            "{overview}"
+        );
 
         // Counts per type instead of a row per object.
         assert_eq!(overview["counts"]["CAMERA"], 2, "{}", overview["counts"]);

@@ -13,30 +13,20 @@ use ba_daemon::ServerOptions;
 use ba_protocol::{Request, Response, write_frame};
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 fn temp_root() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let dir = std::path::Path::new("/tmp").join(format!(
-        "ba-gpu-cycles-device-{}-{}",
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&dir).expect("create temp root");
-    dir
+    common::root("gpu-cycles-device")
 }
 
-fn connect(socket: &Path) -> UnixStream {
+fn connect(socket: &Path) -> ba_protocol::transport::Stream {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match UnixStream::connect(socket) {
+        match ba_protocol::transport::connect(socket) {
             Ok(stream) => {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(300)))
@@ -51,7 +41,7 @@ fn connect(socket: &Path) -> UnixStream {
     }
 }
 
-fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
+fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Value {
     let request = Request {
         id: Some(cmd.to_string()),
         cmd: cmd.to_string(),
@@ -68,14 +58,14 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
 }
 
 /// The one gpu block session.ping and session.info share.
-fn gpu_state(stream: &mut UnixStream) -> Value {
+fn gpu_state(stream: &mut ba_protocol::transport::Stream) -> Value {
     let ping = ok(stream, "session.ping", json!({}));
     let info = ok(stream, "session.info", json!({}));
     assert_eq!(ping["gpu"], info["gpu"], "one gpu block, one shape");
     ping["gpu"].clone()
 }
 
-fn set_scene_device(stream: &mut UnixStream, device: &str) {
+fn set_scene_device(stream: &mut ba_protocol::transport::Stream, device: &str) {
     ok(
         stream,
         "script.run",
@@ -83,7 +73,7 @@ fn set_scene_device(stream: &mut UnixStream, device: &str) {
     );
 }
 
-fn cycles_frame(stream: &mut UnixStream, path: &Path) -> Value {
+fn cycles_frame(stream: &mut ba_protocol::transport::Stream, path: &Path) -> Value {
     ok(
         stream,
         "render.frame",

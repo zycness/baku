@@ -10,6 +10,8 @@
 
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -83,15 +85,10 @@ fn differing_px(a: &Path, b: &Path) -> usize {
 
 #[test]
 fn keyed_render_settings_match_stock_blender() {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    if !stock.is_file() {
-        eprintln!("skipping: stock Blender not found at {}", stock.display());
+    let Some(stock) = support::stock_blender() else {
+        eprintln!("skipping: stock Blender not found (set BA_STOCK_BLENDER)");
         return;
-    }
+    };
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

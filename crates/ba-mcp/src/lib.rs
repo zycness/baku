@@ -1,7 +1,7 @@
 //! Pure-Rust MCP JSON-RPC 2.0 server over stdio.
 //!
 //! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
-//! forwards calls to the in-process Blender daemon over its Unix socket, and
+//! forwards calls to the in-process Blender daemon over its local socket, and
 //! attaches an image block for each preview in the results of commands that render.
 
 pub mod client;

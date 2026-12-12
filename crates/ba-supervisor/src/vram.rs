@@ -6,14 +6,17 @@
 //! of memory because of the pool.
 //!
 //! Readings go through a [`GpuMemoryBackend`]. The only backend today is NVML, NVIDIA's
-//! management library (`libnvidia-ml.so.1`, installed with the driver), loaded once per process
-//! with dlopen: no build-time dependency, no helper process per reading. Where it cannot be
-//! loaded or initialised (AMD, Intel, Apple, no driver) the backend is `None`: readings are
-//! unknown and callers say so instead of guessing. A new backend needs card memory
-//! (total/used/free) and, for the per-worker estimate, per-process usage.
+//! management library (`libnvidia-ml.so.1` on Unix, `nvml.dll` in System32 on Windows, installed
+//! with the driver), loaded once per process with dlopen / LoadLibrary: no build-time dependency,
+//! no helper process per reading. Where it cannot be loaded or initialised (AMD, a machine whose
+//! only GPU is an integrated Intel UHD, Apple, no driver) the backend is `None`: readings are
+//! unknown and callers say so instead of guessing, and every check that needs a reading is
+//! skipped rather than estimated (GPU admission admits on the slot queue alone and reports
+//! [`crate::gpu_slot::VramCheck::Unknown`]). A new backend needs card memory (total/used/free)
+//! and, for the per-worker estimate, per-process usage.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
 use std::sync::OnceLock;
 
 /// Environment variable that turns VRAM readings off: `none` (tests of the unknown path).
@@ -90,19 +93,44 @@ struct Nvml {
 unsafe impl Send for Nvml {}
 unsafe impl Sync for Nvml {}
 
-#[cfg(unix)]
 fn load_nvml() -> Option<Nvml> {
+    #[cfg(windows)]
     unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
-        let ptr = unsafe { libc::dlsym(lib, name.as_ptr() as *const c_char) };
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        let ptr = unsafe { GetProcAddress(lib, name.as_ptr()) }?;
+        // SAFETY: T is the function pointer type of the named symbol.
+        Some(unsafe { std::mem::transmute_copy(&ptr) })
+    }
+    #[cfg(unix)]
+    unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+        let ptr = unsafe { libc::dlsym(lib, name.as_ptr() as *const std::ffi::c_char) };
         // SAFETY: T is the function pointer type of the named symbol.
         (!ptr.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
     }
     // The driver's library; never unloaded (a reading may run on any thread at any time).
+    #[cfg(windows)]
+    let lib = {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        let handle = unsafe {
+            LoadLibraryExW(
+                windows_sys::w!("nvml.dll"),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        handle
+    };
+    #[cfg(unix)]
     let lib = [&b"libnvidia-ml.so.1\0"[..], &b"libnvidia-ml.so\0"[..]]
         .into_iter()
         .map(|name| unsafe {
             libc::dlopen(
-                name.as_ptr() as *const c_char,
+                name.as_ptr() as *const std::ffi::c_char,
                 libc::RTLD_NOW | libc::RTLD_LOCAL,
             )
         })
@@ -120,11 +148,6 @@ fn load_nvml() -> Option<Nvml> {
             compute_processes: symbol(lib, b"nvmlDeviceGetComputeRunningProcesses_v3\0"),
         })
     }
-}
-
-#[cfg(not(unix))]
-fn load_nvml() -> Option<Nvml> {
-    None
 }
 
 /// NVML, loaded and initialised on first use; None when unavailable or turned off with

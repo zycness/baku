@@ -5,12 +5,12 @@
 
 mod support;
 
+use ba_protocol::transport::{self, Stream};
 use ba_protocol::{Request, read_frame, write_frame};
 use ba_spec::specs;
 use ba_spec::{CommandSpec, SpecRegistry, validate_params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -387,7 +387,7 @@ fn p_spec_5_lookups_agree() {
 /// One GPU-free ba-daemon served in this test process (Blender initialised on its own thread),
 /// with its socket and config file in a private temp dir; nothing else talks to it.
 struct Daemon {
-    stream: Mutex<(UnixStream, u64)>,
+    stream: Mutex<(Stream, u64)>,
     dir: std::path::PathBuf,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -427,7 +427,7 @@ impl Daemon {
             });
             let deadline = Instant::now() + Duration::from_secs(120);
             let stream = loop {
-                match UnixStream::connect(&socket) {
+                match transport::connect(&socket) {
                     Ok(s) => break s,
                     Err(e) if Instant::now() < deadline => {
                         let _ = e;

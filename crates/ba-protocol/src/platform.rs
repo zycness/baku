@@ -6,6 +6,7 @@
 //! never need code changes.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Environment variable naming the runtime folder, used exactly as given.
@@ -19,12 +20,27 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| !v.is_empty())
 }
 
+/// A path from environment variable `name`, if set and non-empty.
+///
+/// A Unix shell on Windows (Git Bash, MSYS) exports POSIX paths such as `/c/Users/me` in
+/// `HOME` and `XDG_*`; those are not Windows paths (no drive prefix), so a Windows process
+/// ignores them instead of resolving them against the current drive and landing in
+/// `C:\c\Users\me`.
+fn env_path(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(non_empty(std::env::var_os(name))?);
+    if cfg!(windows) && !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
 /// The runtime folder: every session's record, life lock, socket and log, and the scratch folder.
 ///
 /// BAKU_RUNTIME_DIR, used exactly as given, else `~/.baku` on every OS: one folder
-/// per user, so every process of the user (a login shell, cron, sudo -u, a service) finds the same
-/// sessions, and nothing age-cleans it under a live daemon (as /tmp, $TMPDIR and /run/user at
-/// logout do). Session liveness is a flock there, so it must be on a local filesystem.
+/// per user, so every process of the user (a login shell, a scheduled task, a service) finds the
+/// same sessions, and nothing age-cleans it under a live daemon (as /tmp, $TMPDIR and /run/user at
+/// logout do). Session liveness is a kernel lock on a file there, so it must be on a local
+/// filesystem.
 pub fn runtime_dir() -> PathBuf {
     if let Some(dir) = non_empty(std::env::var_os(ENV_RUNTIME_DIR)) {
         let dir = PathBuf::from(dir);
@@ -54,8 +70,8 @@ pub fn scratch_dir() -> PathBuf {
 /// macOS, as for most command-line tools). Windows: `%APPDATA%\baku`. Falls back to the
 /// temp dir when no home is known.
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = non_empty(std::env::var_os("XDG_CONFIG_HOME")) {
-        return PathBuf::from(dir).join("baku");
+    if let Some(dir) = env_path("XDG_CONFIG_HOME") {
+        return dir.join("baku");
     }
     if cfg!(windows)
         && let Some(dir) = non_empty(std::env::var_os("APPDATA"))
@@ -78,8 +94,8 @@ pub fn state_dir() -> PathBuf {
     if let Some(dir) = non_empty(std::env::var_os(ENV_STATE_DIR)) {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = non_empty(std::env::var_os("XDG_STATE_HOME")) {
-        return PathBuf::from(dir).join("baku");
+    if let Some(dir) = env_path("XDG_STATE_HOME") {
+        return dir.join("baku");
     }
     if cfg!(windows)
         && let Some(dir) = non_empty(std::env::var_os("LOCALAPPDATA"))
@@ -92,14 +108,29 @@ pub fn state_dir() -> PathBuf {
     std::env::temp_dir().join("baku")
 }
 
-/// The user's home directory: `HOME`, or `USERPROFILE` on Windows, else the user database's
-/// (a process started without `HOME`, such as some services).
+/// The user's home directory: `HOME` (a Windows path on Windows), `USERPROFILE` on Windows,
+/// then `HOMEDRIVE` + `HOMEPATH`, else the user database's (a process started without `HOME`,
+/// such as some services).
+///
+/// A `HOME` that is not a Windows path is ignored in favour of the profile: Git Bash and MSYS
+/// set `HOME=/c/Users/me`, and every process of the user (a login shell, a service, the desktop
+/// app) must find the same `~/.baku`.
 pub fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = non_empty(std::env::var_os("HOME")) {
-        return Some(PathBuf::from(home));
+    if let Some(home) = env_path("HOME") {
+        return Some(home);
     }
     if cfg!(windows) {
-        return non_empty(std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        if let Some(home) = non_empty(std::env::var_os("USERPROFILE")) {
+            return Some(PathBuf::from(home));
+        }
+        if let (Some(drive), Some(path)) = (
+            non_empty(std::env::var_os("HOMEDRIVE")),
+            non_empty(std::env::var_os("HOMEPATH")),
+        ) {
+            let mut home = drive;
+            home.push(path);
+            return Some(PathBuf::from(home));
+        }
     }
     std::env::home_dir()
 }
@@ -117,6 +148,27 @@ pub fn expand_home(raw: &str) -> PathBuf {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(raw),
     }
+}
+
+/// Replace `to` with `from`, as [`std::fs::rename`] does: the destination either keeps its old
+/// contents or has the new ones, never a mix.
+///
+/// Windows refuses to replace a file another process opened without `FILE_SHARE_DELETE` (a virus
+/// scanner, a backup, an editor) with a sharing violation or access denied, where Unix simply
+/// unlinks it. Those transient errors are retried a few times over ~150 ms; any other error, and
+/// the whole call on Unix, is handled once.
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for ms in [10, 20, 40, 80] {
+        match std::fs::rename(from, to) {
+            // Access denied, sharing violation or lock violation.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(from, to)
 }
 
 /// Owner-only file creation: mode 0600 on Unix, the default ACL (the user's profile) elsewhere.
@@ -296,5 +348,25 @@ mod tests {
             assert_eq!(expand_home("~"), home);
             assert_eq!(expand_home("~/x"), home.join("x"));
         }
+    }
+
+    #[test]
+    fn replace_file_replaces_the_destination() {
+        let dir = std::env::temp_dir().join(format!("ba-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("from.tmp");
+        let to = dir.join("to.json");
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+
+        replace_file(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+
+        let err = replace_file(&from, &to).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

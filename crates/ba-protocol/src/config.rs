@@ -5,7 +5,7 @@
 //! Every field has a default, therefore a missing file (or a missing field in an
 //! existing file) is valid.
 
-use crate::platform::OwnerOnly;
+use crate::platform::{OwnerOnly, replace_file};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -343,7 +343,7 @@ impl BaConfig {
             f.write_all(json.as_bytes())?;
             f.sync_all()?;
             drop(f);
-            std::fs::rename(&tmp, path)?;
+            replace_file(&tmp, path)?;
             Ok::<(), std::io::Error>(())
         })();
         if let Err(source) = result {

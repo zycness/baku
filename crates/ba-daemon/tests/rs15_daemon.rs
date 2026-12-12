@@ -16,35 +16,27 @@ use ba_protocol::{ErrorCode, ProgressEvent, Request, Response, read_frame, write
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 const TOKEN: &str = "rs15-secret-token";
 
 fn temp_root() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let dir =
-        std::path::Path::new("/tmp").join(format!("ba-rs15-e2e-{}-{}", std::process::id(), nanos));
-    fs::create_dir_all(&dir).expect("create temp root");
-    dir
+    common::root("rs15-e2e")
 }
 
 struct Client {
-    stream: UnixStream,
+    stream: ba_protocol::transport::Stream,
     token: Option<String>,
     next_id: u64,
 }
 
 impl Client {
     fn connect(socket: &Path, token: Option<&str>) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = ba_protocol::transport::connect(socket)?;
         stream.set_read_timeout(Some(Duration::from_secs(20)))?;
         stream.set_write_timeout(Some(Duration::from_secs(20)))?;
         Ok(Self {
@@ -236,8 +228,12 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         serde_json::from_str(&fs::read_to_string(config_path).expect("config written"))
             .expect("config JSON");
     assert_eq!(on_disk["gpu_slots"], 3);
-    let mode = fs::metadata(config_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "config file must be 0600");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config file must be 0600");
+    }
 
     let before = fs::read(config_path).expect("config written");
     let flat = ok(

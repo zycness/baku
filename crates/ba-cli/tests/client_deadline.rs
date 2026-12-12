@@ -10,7 +10,7 @@ mod silence;
 
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,8 @@ struct Runtime(PathBuf);
 
 impl Runtime {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("ba-deadline-{tag}-{}", std::process::id()));
+        let dir = ba_protocol::transport::test_root()
+            .join(format!("ba-deadline-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -223,8 +223,10 @@ fn raw(runtime: &Runtime, session: &str, cmd: &str, params: Value, protocol: Opt
         request["protocol"] = json!(protocol);
     }
     let body = request.to_string();
-    let mut stream =
-        std::os::unix::net::UnixStream::connect(record["socket_path"].as_str().unwrap()).unwrap();
+    let mut stream = ba_protocol::transport::connect(std::path::Path::new(
+        record["socket_path"].as_str().unwrap(),
+    ))
+    .unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();

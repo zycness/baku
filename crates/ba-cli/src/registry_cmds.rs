@@ -15,12 +15,14 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(&ba_spec::guide::guide());
     text.push_str("\nUsage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
-    text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths A:B]\n");
+    text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths DIRS]\n");
     text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
-    text.push_str(
-        "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n",
-    );
+    text.push_str(if cfg!(windows) {
+        "    exited (up to 15 s; --kill then force-ends the session's own processes)\n"
+    } else {
+        "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n"
+    });
     text.push_str("  ba mcp [--no-output-schema]\n\n");
     text.push_str("Parameters:\n");
     text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");

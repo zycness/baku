@@ -17,6 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// A Vulkan ICD that loads, negotiates the loader interface and fails every vkCreateInstance.
+#[cfg(unix)]
 const FAILING_ICD: &str = r#"
 #include <string.h>
 typedef int VkResult;
@@ -231,6 +232,9 @@ fn a_gpu_daemon_without_a_vulkan_driver_runs_gpu_free() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Unix only: builds a shared library from C source with the system compiler, which Windows
+/// does not ship (and the stub uses ELF visibility attributes).
+#[cfg(unix)]
 #[test]
 fn a_gpu_daemon_whose_vulkan_driver_fails_runs_gpu_free() {
     let root = temp_root("badvk");

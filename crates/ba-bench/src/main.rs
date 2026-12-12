@@ -103,7 +103,7 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
         report.note("--heavy only affects GPU sequences; pass --gpu to use it.");
     }
 
-    // CPU-only transport cost: a CLI<->daemon round trip over a Unix socket,
+    // CPU-only transport cost: a CLI<->daemon round trip over a local socket,
     // plus full end-to-end fresh connection + CLI process invocation against a warm daemon.
     measure::measure_ipc(args.repeat, &mut report);
     if !args.no_probe {
@@ -274,6 +274,8 @@ fn emit(report: &Report, args: &cli::Args, out: &mut impl Write) {
 }
 
 fn load_note() -> String {
+    // Linux reports a load average in /proc; other platforms have no portable equivalent.
+    #[cfg(target_os = "linux")]
     let load = std::fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|s| {
@@ -282,6 +284,8 @@ fn load_note() -> String {
                 .and_then(|v| v.parse::<f64>().ok())
         })
         .unwrap_or(0.0);
+    #[cfg(not(target_os = "linux"))]
+    let load = 0.0f64;
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);

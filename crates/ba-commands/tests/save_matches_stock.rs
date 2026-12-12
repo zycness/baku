@@ -6,12 +6,13 @@
 //! its images and materials listed with users and fake users. GPU-free.
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::shared_engine;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::process::Command;
 
 /// The images and materials this test makes, as [name, users, use_fake_user], after a reopen.
@@ -81,18 +82,11 @@ return n;", "params": {"png": png, "out": in_script}}),
     assert_eq!(listings[0], want, "ba.session.save in a script");
     assert_eq!(listings[1], want, "session.save");
 
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("opt/blender/blender")))
-        .unwrap_or_default();
-    if !stock.is_file() {
-        eprintln!(
-            "skipping the stock run: stock Blender not found at {}",
-            stock.display()
-        );
+    let Some(stock) = support::stock_blender() else {
+        eprintln!("skipping the stock run: stock Blender not found (set BA_STOCK_BLENDER)");
         let _ = std::fs::remove_dir_all(&dir);
         return;
-    }
+    };
     let out = Command::new(&stock)
         .args(["-b", "--factory-startup", "--python-expr", STOCK_PY, "--"])
         .arg(&png)

@@ -3,8 +3,9 @@
 //! ignored), which the kernel enforces on every write like a full disk: 0 bytes leaves empty files,
 //! 300 truncated ones, deterministically. Before, a PNG sequence written through OpenImageIO
 //! reported success, and Blender logged "Saved", for every one of them. Cycles on the CPU, on the
-//! shared engine.
-#![cfg(feature = "script")]
+//! shared engine. Unix only: the limit and its "File too large" error are the POSIX ones; Windows
+//! has no RLIMIT_FSIZE and refuses a write with its own error instead.
+#![cfg(all(unix, feature = "script"))]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

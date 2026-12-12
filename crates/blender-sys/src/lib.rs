@@ -326,8 +326,8 @@ pub fn lib_patch() -> Option<String> {
 }
 
 /// Path of the library this process loaded, as the dynamic loader found it (the executable's
-/// ../lib, or LD_LIBRARY_PATH / DYLD_LIBRARY_PATH): Blender's data dir is beside it. Windows: the
-/// executable's directory, where the loader looks first.
+/// ../lib, or LD_LIBRARY_PATH / DYLD_LIBRARY_PATH). On Windows the DLL can come from
+/// the executable directory (release) or PATH (a development build).
 pub fn loaded_lib_path() -> PathBuf {
     #[cfg(unix)]
     {
@@ -336,6 +336,21 @@ pub fn loaded_lib_path() -> PathBuf {
         if found && !info.dli_fname.is_null() {
             let name = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
             return std::fs::canonicalize(&*name).unwrap_or_else(|_| PathBuf::from(&*name));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+
+        // The static import keeps this module loaded for the lifetime of the process.
+        let module = unsafe { GetModuleHandleW(windows_sys::w!("baku.dll")) };
+        if !module.is_null() {
+            let mut path = vec![0u16; 32768];
+            let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+            if len > 0 && (len as usize) < path.len() {
+                return std::ffi::OsString::from_wide(&path[..len as usize]).into();
+            }
         }
     }
     std::env::current_exe()

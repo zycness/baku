@@ -1,8 +1,8 @@
 //! RS-17 acceptance tests for the pure-Rust MCP stdio server.
 //!
 //! These tests never initialize Blender and never leave a process behind: the
-//! command transport is injected, except for one UnixStream::pair framing test
-//! and one lazy-client test that points at a missing socket with autostart off.
+//! command transport is injected, except for one in-process stream-pair framing
+//! test and one lazy-client test that points at a missing socket with autostart off.
 //!
 //! GPU policy: no test here starts a daemon, initializes a GPU backend, or
 //! renders. ImageContent tests use the pre-made 1x1 PNG fixture below. Any
@@ -25,7 +25,6 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,8 +40,7 @@ fn png_bytes() -> Vec<u8> {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let dir = std::path::Path::new("/tmp")
+    let dir = ba_protocol::transport::test_root()
         .join(format!("ba-mcp-rs17-{tag}-{}-{unique}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1411,7 +1409,7 @@ fn serve_skips_blank_lines_and_handles_eof() {
 
 #[test]
 fn blender_client_frames_requests_and_maps_errors() {
-    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let (client_stream, server_stream) = ba_protocol::transport::pair().unwrap();
     let handle = std::thread::spawn(move || {
         let mut stream = server_stream;
         let request: Request = read_frame(&mut stream).unwrap().unwrap();
@@ -1435,12 +1433,9 @@ fn blender_client_frames_requests_and_maps_errors() {
         write_frame(&mut stream, &Response::err(request.id, body, 0.1)).unwrap();
     });
 
-    let mut client = BlenderClient::from_stream(
-        "/tmp/fake-daemon.sock",
-        client_stream,
-        Some("tok".to_string()),
-    )
-    .unwrap();
+    let mut client =
+        BlenderClient::from_stream("fake-daemon.sock", client_stream, Some("tok".to_string()))
+            .unwrap();
     assert_eq!(
         client.call("session.ping", json!({})).unwrap()["pong"],
         true
@@ -1537,7 +1532,8 @@ fn missing_socket_without_autostart_is_a_tool_error() {
     let options = SessionClientOptions {
         session_id: "absent".to_string(),
         runtime_dir: Some(root.clone()),
-        socket_path: Some(root.join("absent.sock")),
+        // A short relative name: the test is the missing socket, not a path-length limit.
+        socket_path: Some(PathBuf::from("absent.sock")),
         autostart: false,
         respect_env: false,
         ..SessionClientOptions::default()

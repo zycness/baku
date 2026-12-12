@@ -33,7 +33,7 @@
 //! poll.
 //!
 //! A lock taken on a file that was replaced between open and lock is dropped and taken again
-//! (fstat == stat by device and inode).
+//! (fstat == stat by device and inode; on Windows the file ID).
 //!
 //! A holder writes who it is into its lock file ([`Holder`]) and clears it on release, so a
 //! process that cannot get in can name the holders ([`slot_states`]) instead of sending anyone
@@ -61,11 +61,15 @@
 //! A daemon that keeps GPU render data between commands registers in `<prefix>-idle/`
 //! ([`IdleHolder`]), so that under VRAM pressure the one idle longest gives its data back first.
 //!
-//! Unix uses flock(2); other platforms use std's `File::try_lock`.
+//! Unix locks with flock(2). Windows locks with `LockFileEx` on one byte at offset 1 GiB: its
+//! locks are mandatory, and a lock on the whole file would hide the holder's record and the
+//! reservations' numbers from the other processes that read them. Other platforms use std's
+//! `File::try_lock`; the external-process recipe above is Unix's (Windows has no flock(1)).
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -167,7 +171,7 @@ impl Drop for GpuSlot {
         // Clear the holder record first: the next holder writes its own, and a reader must
         // never see a released slot's.
         let _ = self.file.set_len(0);
-        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        forget_in_forked_children(&self.file);
         unlock(&self.file);
     }
 }
@@ -267,7 +271,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        forget_in_forked_children(&self.file);
         unlock(&self.file);
     }
 }
@@ -297,7 +301,7 @@ fn reserve(dir: &Path, ticket: &Ticket, mib: u64) -> io::Result<Reservation> {
     if !try_lock(&file)? {
         return Err(io::Error::other("a new reservation was already locked"));
     }
-    crate::liveness::close_in_forked_children(file.as_raw_fd());
+    close_in_forked_children(&file);
     write_number(&file, mib);
     Ok(Reservation { file, path })
 }
@@ -372,6 +376,23 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Keep this lock from a forked child: Unix closes the descriptor in every child (a process
+/// forked without exec shares its flock otherwise); Windows has no fork.
+fn close_in_forked_children(file: &File) {
+    #[cfg(unix)]
+    crate::liveness::close_in_forked_children(file.as_raw_fd());
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+/// [`close_in_forked_children`], before the descriptor closes.
+fn forget_in_forked_children(file: &File) {
+    #[cfg(unix)]
+    crate::liveness::forget_in_forked_children(file.as_raw_fd());
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
 #[cfg(unix)]
 fn try_lock(file: &File) -> io::Result<bool> {
     loop {
@@ -387,7 +408,12 @@ fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    crate::liveness::lock_range(file, true, false)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn try_lock(file: &File) -> io::Result<bool> {
     match file.try_lock() {
         Ok(()) => Ok(true),
@@ -403,13 +429,19 @@ fn unlock(file: &File) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn unlock(file: &File) {
+    crate::liveness::unlock_range(file);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn unlock(file: &File) {
     let _ = file.unlock();
 }
 
 /// Lock slot file `path` if it is free, on the file at the path: a lock taken on a file that
-/// was replaced between open and lock (device and inode differ) is dropped and taken again.
+/// was replaced between open and lock (device and inode, or its Windows file ID,
+/// differ) is dropped and taken again.
 fn lock_slot(path: &Path) -> io::Result<Option<File>> {
     loop {
         let file = open_lock_file(path)?;
@@ -522,7 +554,7 @@ pub fn try_acquire_as(
         let path = lock_path(prefix, index);
         if let Some(file) = lock_slot(&path)? {
             write_holder(&file, session, lock);
-            crate::liveness::close_in_forked_children(file.as_raw_fd());
+            close_in_forked_children(&file);
             return Ok(Some(GpuSlot { file, index, path }));
         }
     }
@@ -577,7 +609,7 @@ impl Ticket {
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         if std::fs::write(&tmp, format!("{need} {min_free}")).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            let _ = ba_protocol::platform::replace_file(&tmp, &path);
         }
     }
 
@@ -591,7 +623,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         self.withdraw_need();
         let _ = std::fs::remove_file(&self.path);
-        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        forget_in_forked_children(&self.file);
         unlock(&self.file);
     }
 }
@@ -610,7 +642,9 @@ fn lock_blocking(path: &Path) -> io::Result<File> {
             return Err(error);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    crate::liveness::lock_range(&file, true, true)?;
+    #[cfg(not(any(unix, windows)))]
     file.lock()?;
     Ok(file)
 }
@@ -645,7 +679,7 @@ fn enqueue(request: &SlotRequest) -> io::Result<Ticket> {
         return Err(io::Error::other("a new queue ticket was already locked"));
     }
     drop(admit);
-    crate::liveness::close_in_forked_children(file.as_raw_fd());
+    close_in_forked_children(&file);
     write_holder(
         &file,
         request.holder.as_deref(),
@@ -921,7 +955,7 @@ impl IdleHolder {
                 "this process's idle record is already locked",
             ));
         }
-        crate::liveness::close_in_forked_children(file.as_raw_fd());
+        close_in_forked_children(&file);
         let holder = Self {
             file,
             path,
@@ -980,7 +1014,7 @@ fn idle_dir_of(record: &Path) -> &Path {
 impl Drop for IdleHolder {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        forget_in_forked_children(&self.file);
         unlock(&self.file);
     }
 }
@@ -1288,6 +1322,13 @@ mod tests {
     /// admits the request it held back.
     #[test]
     fn a_dead_holders_reservation_vanishes() {
+        let available = std::process::Command::new("flock")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !available {
+            return; // util-linux flock(1) not installed (and Windows has none)
+        }
         let prefix = prefix("dead-reserve");
         let dir = queue_dir(&prefix);
         std::fs::create_dir_all(&dir).unwrap();

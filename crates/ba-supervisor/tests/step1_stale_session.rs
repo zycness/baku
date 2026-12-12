@@ -9,7 +9,10 @@
 //! re-executes itself with BA_STEP1_FAKE_DAEMON=1 and serves the real wire protocol. Its
 //! clean exit does exactly what ba-daemon's serve_session_with exit path does: unlink the
 //! socket, call remove_own_record, then release its life lock. No Blender, no GPU.
+//!
 
+use ba_protocol::platform::OwnerOnly;
+use ba_protocol::transport;
 use ba_supervisor::ba_protocol::{Request, Response, read_frame, write_frame};
 use ba_supervisor::session::{SessionRecord, remove_own_record};
 use ba_supervisor::{
@@ -19,7 +22,8 @@ use ba_supervisor::{
 use serde_json::json;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -53,7 +57,9 @@ fn step1_fake_daemon_entry() {
     if std::env::var_os("BA_STEP1_FAKE_DAEMON").is_none() {
         return;
     }
+    #[cfg(unix)]
     let parent = unsafe { libc::getppid() };
+    #[cfg(unix)]
     if parent == 1 {
         std::process::exit(0);
     }
@@ -67,7 +73,8 @@ fn step1_fake_daemon_entry() {
     let life = LifeLock::acquire(&life_lock_path(&runtime_root(), &session_id)).expect("life lock");
     std::mem::forget(life);
     let _ = fs::remove_file(&socket);
-    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake socket");
+    let listener = transport::bind(&socket).expect("bind fake socket");
+    #[cfg(unix)]
     let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
     listener.set_nonblocking(true).expect("nonblocking");
     println!("READY {}", socket.display());
@@ -82,11 +89,13 @@ fn step1_fake_daemon_entry() {
     }
 
     loop {
+        #[cfg(unix)]
         if unsafe { libc::getppid() } != parent {
             break;
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
                 let socket = socket.clone();
                 let session_id = session_id.clone();
                 std::thread::spawn(move || {
@@ -152,8 +161,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let path = Path::new("/tmp").join(format!(
+        let path = transport::test_root().join(format!(
             "ba-step1-stale-{tag}-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
@@ -181,7 +189,7 @@ impl Drop for Cleanup {
         for record in self.0.list_records() {
             let _ = self.0.stop(&record.session_id);
             if let Ok(lock) = self.0.life_lock_path(&record.session_id)
-                && let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL)
+                && let Ok(Signalled::Sent(_)) = signal(&lock, ba_supervisor::liveness::KILL)
             {
                 wait_gone(&lock, Instant::now() + Duration::from_secs(5));
             }
@@ -226,7 +234,7 @@ fn write_record(manager: &SessionManager, record: &SessionRecord) {
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .owner_only()
         .open(path)
         .expect("write record");
     use std::io::Write as _;

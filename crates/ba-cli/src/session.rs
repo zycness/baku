@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// How `ba daemon stop` ends a daemon: it waits while the daemon winds down (as after
-/// session.shutdown), then with `kill` SIGTERM/SIGKILL.
+/// session.shutdown), then with `kill` SIGTERM/SIGKILL on Unix (terminate on Windows).
 #[derive(Debug, Clone, Copy)]
 pub struct StopWait {
     pub kill: bool,
@@ -139,7 +139,7 @@ fn status_json(st: &SessionStatus) -> Value {
 fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
     let rec = mgr.read_record(name)?;
     let pid = mgr.liveness(name).ok()?.pid()?;
-    let sock = PathBuf::from(&rec.socket_path);
+    let sock = rec.socket_path;
     if !sock.exists() {
         return None;
     }
@@ -213,8 +213,12 @@ fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
                 running: outcome.running.clone(),
             },
         );
-        out["hint"] = if how.kill {
+        out["hint"] = if how.kill && cfg!(windows) {
+            format!("Session '{name}' did not exit even when told to stop; check its pid.")
+        } else if how.kill {
             format!("Session '{name}' did not exit even when signalled; check its pid.")
+        } else if cfg!(windows) {
+            format!("Session '{name}' has not exited: run 'ba daemon stop --session {name} --kill' to force its processes to exit.")
         } else {
             format!("Session '{name}' has not exited: run 'ba daemon stop --session {name} --kill' to SIGTERM, then SIGKILL its processes.")
         }
@@ -294,13 +298,31 @@ pub fn list_sessions(paths: &Paths) -> Value {
     })
 }
 
+/// `path` as the filesystem names it, or absolute when it cannot be resolved (a socket that is
+/// gone). Windows drive letters and separators are normalised by `std::path::absolute`.
+fn comparable_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether two spellings name the same socket. Windows file names compare without case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let (a, b) = (comparable_path(a), comparable_path(b));
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 pub fn token_for_socket(paths: &Paths, socket: &Path) -> Option<String> {
     let mgr = paths.manager();
-    let target = std::fs::canonicalize(socket).unwrap_or_else(|_| socket.to_path_buf());
     for rec in mgr.list_records() {
-        let rec_path = PathBuf::from(&rec.socket_path);
-        let cand = std::fs::canonicalize(&rec_path).unwrap_or(rec_path);
-        if cand == target {
+        if same_path(&rec.socket_path, socket) {
             return Some(rec.token);
         }
     }
@@ -330,4 +352,24 @@ pub fn resolve_for_call(globals: &Globals) -> Result<Session, CliError> {
     }
     let _ = ErrorCode::ValidationError;
     Ok(sess)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_socket_spellings_match() {
+        assert!(same_path(Path::new("a.sock"), Path::new("a.sock")));
+        assert!(!same_path(Path::new("a.sock"), Path::new("b.sock")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_socket_spellings_ignore_case_and_separators() {
+        assert!(same_path(
+            Path::new(r"C:\Users\A\baku\s.sock"),
+            Path::new("c:/users/a/baku/s.sock")
+        ));
+    }
 }

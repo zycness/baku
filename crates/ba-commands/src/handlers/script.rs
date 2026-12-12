@@ -1479,12 +1479,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .map_err(crate::handlers::scene::shim_err)
     }
 
-    /// A file's bytes mapped read-only: read where they are, never copied.
+    /// A file's bytes mapped read-only (Unix): read where they are, never copied.
+    #[cfg(unix)]
     struct MappedFile {
         ptr: *mut libc::c_void,
         len: usize,
     }
 
+    #[cfg(unix)]
     impl MappedFile {
         fn open(path: &std::path::Path) -> Option<Self> {
             use std::os::fd::AsRawFd;
@@ -1514,10 +1516,28 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
+    #[cfg(unix)]
     impl Drop for MappedFile {
         fn drop(&mut self) {
             // SAFETY: unmaps exactly the mapping open made.
             unsafe { libc::munmap(self.ptr, self.len) };
+        }
+    }
+
+    /// A file's bytes read into memory: the standard library has no mmap on Windows, so the
+    /// pre-run save is copied once instead of being hashed where it is.
+    #[cfg(not(unix))]
+    struct MappedFile(Vec<u8>);
+
+    #[cfg(not(unix))]
+    impl MappedFile {
+        fn open(path: &std::path::Path) -> Option<Self> {
+            let bytes = std::fs::read(path).ok()?;
+            (!bytes.is_empty()).then_some(Self(bytes))
+        }
+
+        fn bytes(&self) -> &[u8] {
+            &self.0
         }
     }
 

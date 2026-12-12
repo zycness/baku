@@ -179,8 +179,8 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
     let run = ok!(
         "script.run",
         json!({"code": format!(
-            "const r = await ba.render.frame({{path: '{}', width: {wide}, height: {high}}}); return r.preview.path;",
-            dir.join("run.png").display()
+            "const r = await ba.render.frame({{path: {:?}, width: {wide}, height: {high}}}); return r.preview.path;",
+            dir.join("run.png")
         )}),
     );
     assert_eq!(run["previews"], json!([run["result"]]), "{run}");
@@ -206,13 +206,13 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
         "script.run",
         json!({"code": format!(
             "D.objects.get('Cube').location.z = 0.5;\n\
-             await ba.session.save({{path: '{blend}'}});\n\
-             await ba.render.frame({{path: '{a}', width: {wide}, height: {high}}});\n\
-             await ba.render.frame({{path: '{b}'}});\n\
+             await ba.session.save({{path: {blend:?}}});\n\
+             await ba.render.frame({{path: {a:?}, width: {wide}, height: {high}}});\n\
+             await ba.render.frame({{path: {b:?}}});\n\
              return 'ok';",
-            blend = dir.join("round.blend").display(),
-            a = dir.join("round_a.png").display(),
-            b = dir.join("round_b.png").display(),
+            blend = dir.join("round.blend"),
+            a = dir.join("round_a.png"),
+            b = dir.join("round_b.png"),
         )}),
     );
     assert_eq!(

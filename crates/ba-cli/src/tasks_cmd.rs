@@ -82,8 +82,11 @@ fn split(tokens: &[String], flags: &[&str]) -> Result<(Vec<String>, Map<String, 
                 format!("--timeout_ms takes a whole number, not '{value}'")
             ))?),
             "origin-file" => {
-                let text = std::fs::read_to_string(&value)
-                    .map_err(|e| CliError::validation(format!("--origin-file {value}: {e}")))?;
+                // cmd.exe does not expand ~; the CLI does so every platform reads it alike.
+                let file = ba_protocol::platform::expand_home(&value);
+                let text = std::fs::read_to_string(&file).map_err(|e| {
+                    CliError::validation(format!("--origin-file {}: {e}", file.display()))
+                })?;
                 params.insert("origin".into(), json!(text));
                 i += 1;
                 continue;
@@ -163,7 +166,18 @@ fn run_inner(globals: &Globals, word: &str, tokens: &[String]) -> Result<Value, 
                 "name".into(),
                 positional(&positionals, 0, "the artifact name")?,
             );
-            params.insert("path".into(), positional(&positionals, 1, "the path")?);
+            // `put` canonicalizes the path in the supervisor; expand ~ first because cmd.exe
+            // does not, and keep the rest relative to the caller's directory as on Unix.
+            let path = positional(&positionals, 1, "the path")?;
+            let path = path.as_str().unwrap_or_default();
+            params.insert(
+                "path".into(),
+                json!(
+                    ba_protocol::platform::expand_home(path)
+                        .display()
+                        .to_string()
+                ),
+            );
             too_many(&positionals, 2)?;
             store.put(&Value::Object(params)).map_err(command_error)
         }

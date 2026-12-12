@@ -15,15 +15,16 @@ use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn connect(socket: &Path) -> UnixStream {
+mod common;
+
+fn connect(socket: &Path) -> ba_protocol::transport::Stream {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match UnixStream::connect(socket) {
+        match ba_protocol::transport::connect(socket) {
             Ok(stream) => {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(300)))
@@ -38,7 +39,7 @@ fn connect(socket: &Path) -> UnixStream {
     }
 }
 
-fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
+fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Value {
     let request = Request {
         id: Some(cmd.to_string()),
         cmd: cmd.to_string(),
@@ -77,7 +78,7 @@ struct ShutdownOnDrop<'a>(&'a Path);
 
 impl Drop for ShutdownOnDrop<'_> {
     fn drop(&mut self) {
-        if let Ok(mut stream) = UnixStream::connect(self.0) {
+        if let Ok(mut stream) = ba_protocol::transport::connect(self.0) {
             let request = Request {
                 id: Some("shutdown".to_string()),
                 cmd: "session.shutdown".to_string(),
@@ -159,9 +160,7 @@ fn client_scenario(socket: &Path, cache: &Path) {
 #[test]
 #[ignore = "needs the GPU"]
 fn the_first_gpu_render_finds_the_kernels_compiled() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root = Path::new("/tmp").join(format!("ba-warm-kernels-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = common::root("warm-kernels");
     let cache = root.join("cache");
     fs::create_dir_all(&cache).unwrap();
     // An empty Cycles cache for this process; set before Blender starts and any thread runs.

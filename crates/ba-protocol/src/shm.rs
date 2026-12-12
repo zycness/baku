@@ -22,7 +22,7 @@
 //! The checksum and explicit counts let readers reject truncated, corrupted or
 //! mismatched buffers before touching Blender.
 
-use crate::platform::OwnerOnly;
+use crate::platform::{OwnerOnly, replace_file};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -247,7 +247,7 @@ pub fn write_mesh_shm_to(path: impl AsRef<Path>, mesh: &MeshBuffers) -> Result<(
                     let _ = std::fs::remove_file(&tmp);
                     return Err(io_error("write", path, source));
                 }
-                if let Err(source) = std::fs::rename(&tmp, path) {
+                if let Err(source) = replace_file(&tmp, path) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(io_error("replace", path, source));
                 }

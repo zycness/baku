@@ -4474,22 +4474,26 @@ mod tests {
 
     #[test]
     fn output_path_resolution_handles_dirs_and_extensions() {
-        let dir = Path::new("/tmp/opencode/ba-rs11-out");
+        let dir = std::env::temp_dir().join("ba-rs11-out");
+        let renders = dir.join("renders");
+        let as_dir = format!("{}/", renders.display());
+        let hero = renders.join("hero");
+        let hero_png = renders.join("hero.png");
         assert_eq!(
-            resolve_output(None, "preview", 7, "PNG", dir),
+            resolve_output(None, "preview", 7, "PNG", &dir),
             dir.join("preview_0007.png")
         );
         assert_eq!(
-            resolve_output(Some("/tmp/opencode/x/"), "frame", 3, "PNG", dir),
-            PathBuf::from("/tmp/opencode/x/frame_0003.png")
+            resolve_output(Some(&as_dir), "frame", 3, "PNG", &dir),
+            renders.join("frame_0003.png")
         );
         assert_eq!(
-            resolve_output(Some("/tmp/opencode/hero"), "frame", 3, "JPEG", dir),
-            PathBuf::from("/tmp/opencode/hero.jpg")
+            resolve_output(Some(hero.to_str().unwrap()), "frame", 3, "JPEG", &dir),
+            renders.join("hero.jpg")
         );
         assert_eq!(
-            resolve_output(Some("/tmp/opencode/hero.png"), "frame", 3, "PNG", dir),
-            PathBuf::from("/tmp/opencode/hero.png")
+            resolve_output(Some(hero_png.to_str().unwrap()), "frame", 3, "PNG", &dir),
+            hero_png
         );
     }
 

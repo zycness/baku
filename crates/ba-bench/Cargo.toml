@@ -9,3 +9,6 @@ blender-sys = { path = "../blender-sys" }
 ba-protocol = { path = "../ba-protocol" }
 ba-imaging = { path = "../ba-imaging" }
 serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+libc = { workspace = true }

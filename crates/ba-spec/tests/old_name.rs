@@ -2,6 +2,9 @@
 //! outside tools/old-name-allowlist.txt (the product is Baku), and the check itself finds such a
 //! line and honours the allowlist.
 
+// The check and its fixture invoke a Unix shell script.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

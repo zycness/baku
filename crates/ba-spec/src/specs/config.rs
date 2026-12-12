@@ -112,7 +112,7 @@ fn config_properties() -> Value {
             "type": "array",
             "items": {"type": "string"},
             "default": [],
-            "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BAKU_SCRIPT_MODULE_PATHS (':'-separated)."
+            "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BAKU_SCRIPT_MODULE_PATHS (';' on Windows, ':' on Unix)."
         }
     })
 }

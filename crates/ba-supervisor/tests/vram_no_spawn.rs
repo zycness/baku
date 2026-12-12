@@ -1,6 +1,9 @@
 //! A VRAM reading starts no process: with a fake `nvidia-smi` first on PATH that leaves a mark
 //! when run, card and per-process readings (as admission and the GPU out-of-memory report take
 //! them) leave none. One test per binary: it sets PATH for the whole process.
+//!
+//! Unix only: the fake probe is a `#!/bin/sh` script made executable with a file mode.
+#![cfg(unix)]
 
 use std::path::PathBuf;
 

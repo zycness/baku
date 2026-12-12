@@ -331,16 +331,13 @@ fn simple_name_for(path: &str) -> String {
 
 /// A random UUID (version 4), as asset catalog ids are.
 fn random_uuid() -> Result<String, CommandError> {
-    use std::io::Read as _;
     let mut buf = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut buf))
-        .map_err(|e| {
-            CommandError::new(
-                ErrorCode::InternalError,
-                format!("Cannot read random bytes for a catalog id: {e}"),
-            )
-        })?;
+    getrandom::fill(&mut buf).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Cannot read random bytes for a catalog id: {e}"),
+        )
+    })?;
     // Version 4, variant 1, as BLI_uuid_generate_random writes them.
     buf[6] = (buf[6] & 0x0f) | 0x40;
     buf[8] = (buf[8] & 0x3f) | 0x80;
@@ -512,7 +509,7 @@ mod tests {
 
     #[test]
     fn uuid_has_the_shape_blender_writes() {
-        let id = random_uuid().expect("urandom");
+        let id = random_uuid().expect("random bytes");
         assert_eq!(id.len(), 36);
         assert_eq!(
             id.chars().filter(|c| *c == '-').count(),
@@ -520,7 +517,7 @@ mod tests {
             "four dashes: {id}"
         );
         assert_eq!(&id[14..15], "4", "version 4: {id}");
-        assert_ne!(id, random_uuid().expect("urandom"), "ids differ");
+        assert_ne!(id, random_uuid().expect("random bytes"), "ids differ");
     }
 
     #[test]

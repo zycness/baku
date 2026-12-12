@@ -1,6 +1,10 @@
 //! `ba-tear --hold-gpu-slot`, how tear/run.sh --gpu runs tear: the run waits for one of the
 //! machine's GPU slots before its command starts (so no step clock runs while it queues), holds
 //! it while the command runs, and gives the command the run's own slot prefix.
+//!
+//! The command under test is a `sh` script using `flock`, so the property runs on Unix only.
+
+#![cfg(unix)]
 
 use ba_supervisor::gpu_slot;
 use std::path::PathBuf;

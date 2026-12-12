@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 /// `script.run` params that put two keys on `object`'s `data_path[index]`: create the action
 /// when the object has none, add the points, write them in one `foreach_set`, set the
@@ -34,4 +35,23 @@ pub fn key_two_interp(
 /// [`key_two_interp`] with LINEAR interpolation.
 pub fn key_two(object: &str, data_path: &str, index: i64, keys: [(f64, f64); 2]) -> Value {
     key_two_interp(object, data_path, index, keys, "LINEAR")
+}
+
+/// Stock Blender for the tests that compare against it: `BA_STOCK_BLENDER`, else
+/// `~/opt/blender/blender` (`blender.exe` on Windows). None when it is not installed.
+pub fn stock_blender() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("BA_STOCK_BLENDER") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let exe = if cfg!(windows) {
+        "blender.exe"
+    } else {
+        "blender"
+    };
+    let path = ba_protocol::platform::home_dir()?
+        .join("opt")
+        .join("blender")
+        .join(exe);
+    path.is_file().then_some(path)
 }

@@ -11,30 +11,20 @@ use ba_protocol::{ErrorCode, Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 fn temp_root() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let dir = std::path::Path::new("/tmp").join(format!(
-        "teartest-fix-request-not-array-{}-{}",
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&dir).expect("create temp root");
-    dir
+    common::root("parse-error")
 }
 
-fn connect_retry(socket: &Path) -> UnixStream {
+fn connect_retry(socket: &Path) -> ba_protocol::transport::Stream {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        match UnixStream::connect(socket) {
+        match ba_protocol::transport::connect(socket) {
             Ok(stream) => {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(20)))
@@ -54,7 +44,7 @@ fn connect_retry(socket: &Path) -> UnixStream {
     }
 }
 
-fn call(stream: &mut UnixStream, request: &Request) -> Response {
+fn call(stream: &mut ba_protocol::transport::Stream, request: &Request) -> Response {
     write_frame(stream, request).expect("write request");
     Response::read(stream, &mut |_| {})
         .expect("read response frame")

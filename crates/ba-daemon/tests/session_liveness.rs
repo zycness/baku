@@ -8,9 +8,11 @@
 //! - After a stop no process keeps the lock file open (no child inherited it).
 
 use ba_supervisor::{Liveness, SessionManager};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod common;
 
 const PREFIX: &str = "teartest-liveness";
 
@@ -18,12 +20,7 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir =
-            std::path::Path::new("/tmp").join(format!("ba-liveness-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::root(&format!("liveness-{tag}")))
     }
 }
 
@@ -76,7 +73,7 @@ fn daemon_pid(manager: &SessionManager, session: &str) -> u32 {
 /// The daemon is this test's child (the supervisor that spawned it reaps it): true once it is
 /// gone.
 fn process_gone(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+    common::process_gone(pid)
 }
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -87,13 +84,17 @@ fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn info_pid(manager: &SessionManager, session: &str) -> Value {
+#[cfg(unix)]
+fn info_pid(manager: &SessionManager, session: &str) -> serde_json::Value {
     manager
         .call(session, "session.info", json!({}))
         .expect("session.info")["pid"]
         .clone()
 }
 
+/// Unix only: Windows keeps a live listener's socket file locked, so removing the path of a
+/// bound socket fails there instead of unlinking it (the daemon rebinds when it can).
+#[cfg(unix)]
 #[test]
 fn a_removed_socket_file_is_bound_again_by_its_daemon() {
     let tmp = Tmp::new("socket");
@@ -129,11 +130,15 @@ fn a_removed_lock_file_ends_its_daemon_without_it_deleting_anything() {
     let record = manager.record_path(&session).unwrap();
 
     std::fs::remove_file(manager.life_lock_path(&session).unwrap()).unwrap();
-    // Every probe says gone at once: the path names no held lock.
+    // Unix: every probe says gone at once, the path names no held lock. Windows removes the
+    // file when the daemon's last handle closes, so the path can still read as held until it
+    // exits; either way the daemon must end without touching the session's files.
+    #[cfg(unix)]
     assert_eq!(manager.liveness(&session).unwrap(), Liveness::Gone);
     wait_for("the daemon exits", Duration::from_secs(10), || {
         process_gone(pid)
     });
+    assert_eq!(manager.liveness(&session).unwrap(), Liveness::Gone);
     assert!(snapshot.is_file(), "the daemon deleted its snapshot");
     assert!(record.is_file(), "the daemon deleted its record");
 
@@ -147,6 +152,8 @@ fn a_removed_lock_file_ends_its_daemon_without_it_deleting_anything() {
     assert!(manager.stop(&session).unwrap());
 }
 
+/// Unix only: Windows cannot remove a folder whose lock file a live daemon holds open.
+#[cfg(unix)]
 #[test]
 fn a_removed_runtime_folder_ends_its_daemon_and_the_next_start_runs_one() {
     let tmp = Tmp::new("root");
@@ -194,7 +201,9 @@ fn stop_waits_for_a_busy_daemon_without_signalling_it() {
     let _ = busy.join().expect("script thread");
 }
 
-/// Every process with a descriptor open on `path` (it may be unlinked already).
+/// Every process with a descriptor open on `path` (it may be unlinked already). Unix only:
+/// Windows has no /proc and no lsof.
+#[cfg(unix)]
 fn processes_with_open(path: &Path) -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
@@ -228,6 +237,7 @@ fn processes_with_open(path: &Path) -> Vec<String> {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn after_a_stop_no_process_keeps_the_session_lock_open() {
     let tmp = Tmp::new("fds");
@@ -281,7 +291,8 @@ fn blenders_temp_dir_is_in_the_sessions_scratch_and_a_killed_ones_goes_with_the_
     let blender_tmp = blender_temp_dirs(&own);
     assert_eq!(blender_tmp.len(), 1, "{}: {blender_tmp:?}", own.display());
 
-    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let lock = manager.life_lock_path(&session).unwrap();
+    ba_supervisor::signal(&lock, ba_supervisor::liveness::KILL).expect("kill the daemon");
     wait_for("the daemon exits", Duration::from_secs(10), || {
         process_gone(pid)
     });

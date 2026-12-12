@@ -247,11 +247,17 @@ fn read_json_source(key: &str, raw: &str, stdin: &mut dyn Read) -> Result<String
         })?;
         Ok(text)
     } else if let Some(path) = raw.strip_prefix('@') {
-        std::fs::read_to_string(path).map_err(|error| {
-            CliError::validation(format!("failed to read --{key} file '{path}': {error}"))
-                .with_hint(format!(
-                    "Check that '{path}' exists and is readable, or pass the object inline: --{key} '{{...}}'."
-                ))
+        // cmd.exe does not expand ~; do it here so @~\params.json works everywhere.
+        let file = ba_protocol::platform::expand_home(path);
+        std::fs::read_to_string(&file).map_err(|error| {
+            CliError::validation(format!(
+                "failed to read --{key} file '{}': {error}",
+                file.display()
+            ))
+            .with_hint(format!(
+                "Check that '{}' exists and is readable, or pass the object inline: --{key} '{{...}}'.",
+                file.display()
+            ))
         })
     } else {
         Ok(raw.to_string())

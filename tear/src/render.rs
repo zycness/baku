@@ -795,7 +795,11 @@ fn stock_bin() -> PathBuf {
     std::env::var_os("BA_TEAR_STOCK_BLENDER")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
+            ba_protocol::platform::home_dir()
+                .unwrap_or_default()
+                .join("opt")
+                .join("blender")
+                .join(format!("blender{}", std::env::consts::EXE_SUFFIX))
         })
 }
 

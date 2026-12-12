@@ -8,18 +8,23 @@
 //! run both through tests/fixtures/run-code-mode.mjs, which hands a script results and errors
 //! the way OpenCode code mode does (`tools.ba` over `ba mcp` stdio, or a `tools.shell` that
 //! runs bash), in an auto-started GPU-free daemon (Cycles on the CPU, tiny frames); they are
-//! skipped when neither node nor bun is on PATH.
+//! skipped when neither node nor bun is on PATH. The live runs are Unix-only (their harness
+//! shell is bash); the static checks below run on every platform.
 
 use ba_mcp::tools::DESCRIBE_TOOL;
 use ba_spec::SpecRegistry;
 use ba_spec::job_options::{JOB_OPTION_KEYS, accepts_job_options};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 const EXAMPLE: &str = "crates/ba-cli/tests/fixtures/code-mode-shots.js";
 const SHELL_EXAMPLE: &str = "crates/ba-cli/tests/fixtures/code-mode-shots-shell.js";
+#[cfg(unix)]
 const RUNNER: &str = "crates/ba-cli/tests/fixtures/run-code-mode.mjs";
 
 fn repo_file(path: &str) -> String {
@@ -281,6 +286,7 @@ fn key_parser_reads_literals() {
 /// `libbaku.so` through the rpath baked in at build time (the installed library),
 /// which may predate this checkout's shim (no `ba_rna_*` symbols the new binding calls, so
 /// every `D.<collection>` comes back undefined). A lane run exports its own library here.
+#[cfg(unix)]
 fn forward_lib_env(command: &mut Command) {
     for key in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "BAKU_LIB_DIR"] {
         if let Some(value) = std::env::var_os(key) {
@@ -289,6 +295,7 @@ fn forward_lib_env(command: &mut Command) {
     }
 }
 
+#[cfg(unix)]
 fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     names.iter().find_map(|name| {
@@ -300,6 +307,7 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
 
 /// Runs `script` with the runner (`shell`: tools.shell only, else over `ba mcp`) in a
 /// fresh runtime dir and session, and returns its result.
+#[cfg(unix)]
 fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
     let Some(js) = find_on_path(&["node", "bun"]) else {
         eprintln!("skipped: neither node nor bun is on PATH");
@@ -357,6 +365,7 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
     Some(serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{stdout}")))
 }
 
+#[cfg(unix)]
 fn check_result(result: &Value) {
     assert_eq!(
         result["shots"],
@@ -383,6 +392,7 @@ fn check_result(result: &Value) {
 }
 
 #[test]
+#[cfg(unix)]
 fn example_runs_through_ba_mcp() {
     if let Some(result) = run_example(EXAMPLE, false, "mcp") {
         check_result(&result);
@@ -390,6 +400,7 @@ fn example_runs_through_ba_mcp() {
 }
 
 #[test]
+#[cfg(unix)]
 fn example_runs_through_the_shell() {
     if let Some(result) = run_example(SHELL_EXAMPLE, true, "shell") {
         check_result(&result);
@@ -399,6 +410,7 @@ fn example_runs_through_the_shell() {
 /// The shell route's error path: a failing command throws with the CLI's error fields, and
 /// a script run names the call that failed.
 #[test]
+#[cfg(unix)]
 fn shell_helpers_throw_the_cli_error() {
     let helpers: String = repo_file(SHELL_EXAMPLE)
         .split("\nconst subject")

@@ -11,6 +11,9 @@ use std::io;
 /// AGX's on Apple silicon) whose `IOUserClientCreator` names `pid`. Opening a Metal device creates
 /// one for the process, so a process that used the GPU has one and a GPU-free process has none.
 ///
+/// Windows: not observable through the standard API (there is no per-process open-file listing),
+/// so this is an error there, never an empty answer.
+///
 /// A process that can't be observed is an error, never an empty answer: "no devices" means the
 /// process was observed and holds none. Each string is the observation itself (the device node on
 /// Linux; the user client's class and its creator on macOS), not a verdict about it.
@@ -33,6 +36,14 @@ pub fn gpu_devices_open(pid: u32) -> io::Result<Vec<String>> {
     #[cfg(target_os = "macos")]
     {
         iokit::gpu_user_clients(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "GPU device observation is not implemented on this platform",
+        ))
     }
 }
 

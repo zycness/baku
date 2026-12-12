@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const PREFIX: &str = "teartest-gpu-admission";
 
 struct Tmp(PathBuf);
@@ -149,11 +151,7 @@ fn scene(samples: u32) -> String {
 
 #[test]
 fn two_daemons_share_one_gpu_slot() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager(
@@ -327,11 +325,7 @@ fn two_daemons_share_one_gpu_slot() {
 #[test]
 #[ignore = "needs the GPU"]
 fn gpu_daemons_queue_for_one_slot() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-gpu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-gpu");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager_with(
@@ -430,11 +424,7 @@ return true;", "timeout_ms": 120_000}),
 /// without gpu_slots_for_cpu_renders) renders with no admission at all.
 #[test]
 fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-free-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-free");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
@@ -519,11 +509,7 @@ fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
 /// for the sessions' lifetime, and all three finish. The waits are printed, not asserted.
 #[test]
 fn renders_queue_one_render_deep_not_one_session_deep() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-three-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-three");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager(
@@ -596,11 +582,7 @@ fn renders_queue_one_render_deep_not_one_session_deep() {
 /// the override queues.
 #[test]
 fn a_cpu_render_needs_no_admission() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-cpu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-cpu");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager(
@@ -676,11 +658,7 @@ fn a_cpu_render_needs_no_admission() {
 /// to look for lock files to find out who to ask.
 #[test]
 fn a_waiting_render_names_the_holding_session() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-who-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-who");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager(
@@ -769,11 +747,7 @@ const IDLE_SECS: u64 = 3;
 /// slot frees, and the daemon idles out after that.
 #[test]
 fn a_queued_background_render_waits_until_admitted() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-bg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-bg");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager_full(
@@ -893,9 +867,7 @@ fn release_after_wait(
 #[test]
 fn a_script_budget_leaves_out_gpu_queue_wait() {
     const BUDGET: u64 = 1500;
-    let root = std::path::Path::new("/tmp").join(format!("ba-gpu-budget-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("gpu-budget");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager(
@@ -970,10 +942,7 @@ fn a_script_budget_leaves_out_gpu_queue_wait() {
 /// A job admitted after a wait for the GPU says it runs again: its stage leaves gpu_wait.
 #[test]
 fn a_job_admitted_after_a_wait_reports_it_runs() {
-    let root =
-        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-st-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("adm-st");
     let tmp = Tmp(root);
     let prefix = tmp.0.join("slots").join("gpu-slot");
     let manager = manager(

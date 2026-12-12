@@ -6,6 +6,9 @@
 //! built library itself: its symbol table names no BlenderSubprocess and no compilation-subprocess
 //! entry point. GPU-free; reads the file, loads nothing.
 
+// MSVC keeps private symbols in a separate PDB, not in the DLL.
+#![cfg(unix)]
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     memchr::memmem::find(haystack, needle).is_some()
 }

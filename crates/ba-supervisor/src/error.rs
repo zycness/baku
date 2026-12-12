@@ -75,7 +75,7 @@ impl SupervisorError {
             Self::InvalidSessionId { .. } => {
                 "Use 1-64 characters from [A-Za-z0-9._-], starting with a letter or digit."
             }
-            Self::Io { .. } => "Check that the runtime directory exists and is writable (0700).",
+            Self::Io { .. } => "Check that the runtime directory exists and is writable.",
             Self::Remote(_) => "The daemon rejected the command; inspect the error details.",
             Self::DaemonNotFound { .. } => {
                 "Build the workspace (cargo build -p ba-daemon) or set BAKU_DAEMON_BIN to the ba-daemon binary."

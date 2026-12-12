@@ -8,6 +8,8 @@
 
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -68,17 +70,11 @@ return out;
 "#;
 
 fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {}",
-        stock.display()
-    );
-    stock
+    support::stock_blender().unwrap_or_else(|| {
+        panic!(
+            "stock Blender not found (set BA_STOCK_BLENDER or install it at ~/opt/blender/blender)"
+        )
+    })
 }
 
 /// `ba` and `stock` have the same keys, strings and booleans, and numbers of equal value.

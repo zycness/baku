@@ -221,7 +221,11 @@ fn cpu_time(pid: u32) -> Option<Duration> {
         };
         (read == size).then(|| Duration::from_nanos(info.pti_total_user + info.pti_total_system))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        crate::liveness::cpu_time(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = pid;
         None

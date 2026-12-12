@@ -12,6 +12,8 @@ use ba_supervisor::{DaemonLauncher, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+mod common;
+
 struct Tmp(PathBuf);
 
 impl Drop for Tmp {
@@ -68,10 +70,7 @@ fn gpu_of(manager: &SessionManager, session: &str) -> Value {
 
 #[test]
 fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root = std::path::Path::new("/tmp").join(format!("ba-gpu-default-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("gpu-default");
     let tmp = Tmp(root.clone());
     let config_file = root.join("config.json");
     std::fs::write(&config_file, "{}").unwrap();

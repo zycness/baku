@@ -4,25 +4,36 @@
 
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+
+/// The CLI's file name next to the daemon's: `ba` on Unix, `ba.exe` on Windows.
+fn cli_name() -> &'static str {
+    if cfg!(windows) { "ba.exe" } else { "ba" }
+}
+
 fn find_ba_cli(daemon_bin: &std::path::Path) -> Option<PathBuf> {
     if let Some(dir) = daemon_bin.parent() {
-        let sibling = dir.join("ba");
+        let sibling = dir.join(cli_name());
         if sibling.is_file() {
             return Some(sibling);
         }
         if let Some(parent) = dir.parent() {
-            let up = parent.join("ba");
+            let up = parent.join(cli_name());
             if up.is_file() {
                 return Some(up);
             }
         }
     }
     None
+}
+
+/// The root of one daemon test: short enough for an AF_UNIX socket path.
+fn temp_root(tag: &str) -> PathBuf {
+    common::root(&format!("cli-latency-{tag}"))
 }
 
 /// A real ba-daemon owned by one test. `Drop` stops it by PID and removes its
@@ -39,11 +50,8 @@ struct DaemonGuard {
 impl DaemonGuard {
     fn start(tag: &str) -> Self {
         let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let root = std::path::Path::new("/tmp")
-            .join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
+        let root = temp_root(tag);
         let rt_dir = root.join("baku");
-        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
         let socket = rt_dir.join("lat.sock");
         let token = "lat-test-token".to_string();
@@ -173,14 +181,14 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
     };
     // Warm up 2 connections.
     for _ in 0..2 {
-        let mut s = UnixStream::connect(&sock_path).expect("warmup connect");
+        let mut s = ba_protocol::transport::connect(&sock_path).expect("warmup connect");
         write_frame(&mut s, &req).expect("warmup write");
         let resp: Response = read_frame(&mut s).expect("warmup read").expect("frame");
         assert!(resp.ok, "warmup ping failed: {resp:?}");
     }
 
     for _ in 0..20 {
-        let mut s = UnixStream::connect(&sock_path).expect("connect");
+        let mut s = ba_protocol::transport::connect(&sock_path).expect("connect");
         write_frame(&mut s, &req).expect("write");
         let resp: Response = read_frame(&mut s).expect("read").expect("frame");
         drop(s);
@@ -243,7 +251,7 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
         token: Some(token),
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
-    if let Ok(mut s) = UnixStream::connect(&sock_path) {
+    if let Ok(mut s) = ba_protocol::transport::connect(&sock_path) {
         let _ = write_frame(&mut s, &shut);
         let _ = read_frame::<_, Response>(&mut s);
     }
@@ -268,14 +276,8 @@ fn a_panicking_test_stops_its_daemon() {
 
     let pid = observed.load(Ordering::SeqCst);
     assert!(pid > 0, "the daemon pid was never recorded");
-    let lock = ba_supervisor::life_lock_path(
-        &std::path::Path::new("/tmp")
-            .join(format!("ba-cli-latency-panic-{}", std::process::id()))
-            .join("baku"),
-        "lat-test",
-    );
     assert!(
-        ba_supervisor::wait_gone(&lock, Instant::now() + Duration::from_secs(5)),
+        common::wait_for(Duration::from_secs(5), || common::process_gone(pid)),
         "ba-daemon {pid} survived a panicking test"
     );
 }
@@ -363,7 +365,7 @@ fn cli_and_mcp_submit_background_jobs() {
         token: Some(daemon.token().to_string()),
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
-    let mut s = UnixStream::connect(daemon.socket()).expect("connect");
+    let mut s = ba_protocol::transport::connect(daemon.socket()).expect("connect");
     write_frame(&mut s, &req).expect("write");
     let resp: Response = read_frame(&mut s).expect("read").expect("frame");
     assert!(!resp.ok, "{resp:?}");

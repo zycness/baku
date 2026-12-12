@@ -5,12 +5,14 @@
 //! that part is skipped when it is missing).
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// A cube, a camera and a sun, rendered with Cycles at 32x18 and 1 sample.
@@ -48,10 +50,7 @@ print("DEVICES" + json.dumps(seen))
 /// Stock Blender's answer (`~/opt/blender/blender`, BA_STOCK_BLENDER overrides), None when it
 /// is not installed.
 fn stock_devices(dir: &Path) -> Option<Value> {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("opt/blender/blender")))
-        .filter(|path| path.is_file())?;
+    let stock = support::stock_blender()?;
     let out = Command::new(&stock)
         .args(["-b", "--factory-startup", "--python-expr", STOCK_PY, "--"])
         .arg(dir.join("stock.blend"))

@@ -6,7 +6,10 @@
 //! libbaku.so, no Vulkan/CUDA context and no render command is involved.
 //! The CLI never passes --init-gpu, so even a real auto-started daemon would
 //! initialise Blender without a GPU backend.
+//!
+//! The rustc-built lifecycle stub uses fork, flock and signals and runs on Unix only.
 
+#[cfg(unix)]
 #[path = "fixtures/silence.rs"]
 mod silence;
 
@@ -14,14 +17,19 @@ use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_
 use serde_json::{Value, json};
 use std::io::Write;
 
+use ba_protocol::transport;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -29,7 +37,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from("/tmp").join(format!(
+        let path = transport::test_root().join(format!(
             "ba-rs16-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -50,23 +58,28 @@ impl Drop for TempDir {
     }
 }
 
+fn isolated_cli(runtime: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+    command.env_clear().env("BAKU_RUNTIME_DIR", runtime);
+    #[cfg(unix)]
+    command.env("PATH", "/usr/bin:/bin");
+    // Winsock locates its AF_UNIX provider through SystemRoot.
+    #[cfg(windows)]
+    command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    command
+}
+
 fn ba(runtime: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ba"))
+    isolated_cli(runtime)
         .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("BAKU_RUNTIME_DIR", runtime)
         .stdin(Stdio::null())
         .output()
         .expect("run ba")
 }
 
 fn ba_with_stdin(runtime: &Path, args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let mut child = isolated_cli(runtime)
         .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("BAKU_RUNTIME_DIR", runtime)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -117,11 +130,13 @@ fn error_code(output: &Output) -> String {
 }
 
 /// The pid holding the session's life lock: its running daemon.
+#[cfg(unix)]
 fn holder(runtime: &Path, session: &str) -> Option<u32> {
     ba_supervisor::probe(&ba_supervisor::life_lock_path(runtime, session)).pid()
 }
 
 /// Waits until `pid` no longer holds the session's life lock (that daemon is fully gone).
+#[cfg(unix)]
 fn wait_dead(runtime: &Path, session: &str, pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while holder(runtime, session) == Some(pid) {
@@ -147,7 +162,7 @@ struct FakeDaemon {
 impl FakeDaemon {
     fn start(dir: &Path) -> Self {
         let socket = dir.join("fake.sock");
-        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        let listener = transport::bind(&socket).expect("bind fake daemon");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
@@ -160,6 +175,7 @@ impl FakeDaemon {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         handle_connection(stream, &thread_stop, &thread_requests);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -190,7 +206,6 @@ impl FakeDaemon {
 impl Drop for FakeDaemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect("127.0.0.1:1");
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -199,7 +214,7 @@ impl Drop for FakeDaemon {
 }
 
 fn handle_connection(
-    mut stream: std::os::unix::net::UnixStream,
+    mut stream: transport::Stream,
     stop: &AtomicBool,
     requests: &Mutex<Vec<Value>>,
 ) {
@@ -229,7 +244,7 @@ fn handle_connection(
     }
 }
 
-fn reply(stream: &mut std::os::unix::net::UnixStream, request: &Request) -> bool {
+fn reply(stream: &mut transport::Stream, request: &Request) -> bool {
     if request.cmd == "job.wait" && request.params["stream_progress"] == json!(true) {
         let event = json!({"job_id": request.params["job_id"], "frame": 1, "frames_done": 1,
                            "total_frames": 2, "progress": 0.5, "stage": "render"});
@@ -722,6 +737,7 @@ fn typed_flags_json_stdin_and_rpc_errors() {
 // Daemon lifecycle against a compiled stub daemon
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn daemon_lifecycle_with_stub_daemon() {
     let runtime = TempDir::new("lifecycle");
@@ -877,6 +893,7 @@ fn daemon_lifecycle_with_stub_daemon() {
     assert_eq!(stdout_json(&stop_auto)["stopped"], true);
 }
 
+#[cfg(unix)]
 #[test]
 fn global_flags_in_any_position_and_daemon_stop_all() {
     let runtime = TempDir::new("flagpos");
@@ -995,6 +1012,7 @@ fn global_flags_in_any_position_and_daemon_stop_all() {
 // Crash recovery through the CLI (stub daemon that can save snapshots and die)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 const RECOVERY_STUB_SOURCE: &str = r##"
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -1248,6 +1266,7 @@ fn main() {
 }
 "##;
 
+#[cfg(unix)]
 fn compile_recovery_stub(dir: &Path) -> PathBuf {
     let source = dir.join("recovery_stub.rs");
     // The stub speaks this build's protocol, as a daemon of this build does.
@@ -1277,11 +1296,13 @@ fn compile_recovery_stub(dir: &Path) -> PathBuf {
 
 /// Compile the recovery stub and return a ba runner that auto-starts it, owned by this test
 /// process.
+#[cfg(unix)]
 fn stub_runner(runtime: &Path) -> impl Fn(&[&str]) -> Output + use<> {
     stub_runner_owned_by(runtime, std::process::id())
 }
 
 /// [`stub_runner`] with the stubs owned by process `owner`: they end once it is gone.
+#[cfg(unix)]
 fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Output + use<> {
     let stub = compile_recovery_stub(runtime);
     let runtime = runtime.to_path_buf();
@@ -1305,6 +1326,7 @@ fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Outpu
     }
 }
 
+#[cfg(unix)]
 fn kill_pid(pid: u32) -> bool {
     Command::new("kill")
         .args(["-KILL", &pid.to_string()])
@@ -1320,11 +1342,13 @@ fn kill_pid(pid: u32) -> bool {
 /// a half-exited one (its leader gone, another thread alive) included. A daemon
 /// that outlives the test process (killed before its guard ran) ends itself: it
 /// watches its owner (BA_TEST_OWNER_PID).
+#[cfg(unix)]
 struct StubDaemons {
     runtime: PathBuf,
     sessions: Vec<String>,
 }
 
+#[cfg(unix)]
 impl StubDaemons {
     fn new(runtime: &Path) -> Self {
         Self {
@@ -1341,6 +1365,7 @@ impl StubDaemons {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StubDaemons {
     fn drop(&mut self) {
         let mut killed = kill_runtime_daemons(&self.runtime);
@@ -1366,6 +1391,7 @@ impl Drop for StubDaemons {
 }
 
 /// Every process executing a file from the test's runtime dir (the compiled stub lives there).
+#[cfg(unix)]
 fn runtime_processes(runtime: &Path) -> Vec<u32> {
     let Ok(runtime) = std::fs::canonicalize(runtime) else {
         return Vec::new();
@@ -1391,6 +1417,7 @@ fn runtime_processes(runtime: &Path) -> Vec<u32> {
 /// SIGKILL every process executing from the runtime dir with kill(2), whatever state it is in
 /// (a half-exited process included: nothing else ends it), and wait until each is gone (it is
 /// reaped by whoever it was reparented to); returns their pids.
+#[cfg(unix)]
 fn kill_runtime_processes(runtime: &Path) -> Vec<u32> {
     let pids = runtime_processes(runtime);
     for pid in &pids {
@@ -1407,6 +1434,7 @@ fn kill_runtime_processes(runtime: &Path) -> Vec<u32> {
 
 /// SIGKILL the holder of every session lock in the runtime dir (each a stub daemon the test
 /// started) and wait until the kernel released the lock; returns their pids.
+#[cfg(unix)]
 fn kill_runtime_daemons(runtime: &Path) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir(runtime.join("sessions")) else {
         return Vec::new();
@@ -1427,6 +1455,7 @@ fn kill_runtime_daemons(runtime: &Path) -> Vec<u32> {
     killed
 }
 
+#[cfg(unix)]
 fn remove_snapshot_dirs(runtime: &Path, pids: &[u32], sessions: &[String]) {
     let Ok(entries) = std::fs::read_dir(runtime.join("scratch")) else {
         return;
@@ -1445,21 +1474,23 @@ fn remove_snapshot_dirs(runtime: &Path, pids: &[u32], sessions: &[String]) {
     }
 }
 
+#[cfg(unix)]
 fn session_record(runtime: &Path, session: &str) -> Value {
     let path = runtime.join("sessions").join(format!("{session}.json"));
     serde_json::from_slice(&std::fs::read(path).expect("record")).expect("record JSON")
 }
 
+#[cfg(unix)]
 fn record_pid(runtime: &Path, session: &str) -> u32 {
     holder(runtime, session).expect("a running daemon")
 }
 
 /// Send one request straight to the session socket.
+#[cfg(unix)]
 fn raw_call(runtime: &Path, session: &str, cmd: &str) {
     let record = session_record(runtime, session);
     let mut stream =
-        std::os::unix::net::UnixStream::connect(record["socket_path"].as_str().unwrap())
-            .expect("connect");
+        transport::Stream::connect(record["socket_path"].as_str().unwrap()).expect("connect");
     let request = Request {
         id: Some("test".to_string()),
         cmd: cmd.to_string(),
@@ -1472,6 +1503,7 @@ fn raw_call(runtime: &Path, session: &str, cmd: &str) {
     assert!(response.expect("reply").ok);
 }
 
+#[cfg(unix)]
 fn ok_json(output: &Output) -> Value {
     assert_eq!(
         output.status.code(),
@@ -1482,6 +1514,7 @@ fn ok_json(output: &Output) -> Value {
     stdout_json(output)
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_crash_recovery_restores_snapshot_saved_through_ba() {
     let runtime = TempDir::new("crashsnap");
@@ -1518,6 +1551,7 @@ fn cli_crash_recovery_restores_snapshot_saved_through_ba() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
     let runtime = TempDir::new("dying");
@@ -1558,6 +1592,7 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
     assert_eq!(stop["stopped"], true);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_command_refused_by_a_stopping_daemon_runs_on_a_fresh_one() {
     let runtime = TempDir::new("stopping");
@@ -1581,11 +1616,12 @@ fn a_command_refused_by_a_stopping_daemon_runs_on_a_fresh_one() {
     assert_eq!(stop["stopped"], true);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
     let runtime = TempDir::new("silent");
     let socket = runtime.path().join("silent.sock");
-    let listener = UnixListener::bind(&socket).expect("bind");
+    let listener = transport::bind(&socket).expect("bind");
     // A daemon that takes a request and then says nothing, not even a keepalive.
     let silent = std::thread::spawn(move || listener.incoming().take(1).collect::<Vec<_>>());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
@@ -1608,6 +1644,7 @@ fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
     drop(silent.join());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_shutdown_waits_for_an_older_daemon_that_does_not_say_it_is_stopping() {
     let runtime = TempDir::new("oldexit");
@@ -1620,6 +1657,7 @@ fn a_shutdown_waits_for_an_older_daemon_that_does_not_say_it_is_stopping() {
     assert_eq!(bye["exited"], true, "{bye}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_shutdown_that_did_not_exit_says_why_and_what_ends_it() {
     let runtime = TempDir::new("notexited");
@@ -1649,6 +1687,7 @@ fn a_shutdown_that_did_not_exit_says_why_and_what_ends_it() {
     assert_eq!(killed["stopped"], true, "{killed}");
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     let runtime = TempDir::new("stopwait");
@@ -1714,6 +1753,7 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_panicking_test_stops_its_stub_daemon() {
     // Regression: the crash-recovery stub used to ignore --idle-shutdown, so a
@@ -1791,6 +1831,7 @@ fn subcommand_help_prints_usage_and_exits_zero() {
     assert!(stdout_text(&output).starts_with("job.list"), "{output:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_half_exited_stub_dies_with_its_guard() {
     let runtime = TempDir::new("halfguard");
@@ -1811,6 +1852,7 @@ fn a_half_exited_stub_dies_with_its_guard() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_half_exited_stub_ends_once_its_test_is_gone() {
     let runtime = TempDir::new("halfowner");

@@ -9,7 +9,8 @@
 //!
 //!   $BAKU_CONFIG
 //!   $XDG_CONFIG_HOME/baku/config.json
-//!   ~/.config/baku/config.json   (default)
+//!   ~/.config/baku/config.json   (the default on Linux and other Unix)
+//!   %APPDATA%\baku\config.json   (Windows)
 //!
 //! Only the keys a call changes are written: they are merged into the file's current
 //! content (other keys, unknown ones included, stay as they are), so a daemon whose live
@@ -18,12 +19,14 @@
 //! overrides (`BAKU_*`) win over the file and are listed by `config.get`.
 
 use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::platform::{OwnerOnly, replace_file};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,7 +84,8 @@ pub fn set_config_path_override(path: Option<PathBuf>) {
     *PATH_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
-/// Config file currently in use.
+/// Config file currently in use: the override, else [`BaConfig::config_path`] (BAKU_CONFIG,
+/// then the platform's user config directory), so every part of Baku reads one file.
 pub fn config_path() -> PathBuf {
     if let Some(path) = PATH_OVERRIDE
         .read()
@@ -90,21 +94,7 @@ pub fn config_path() -> PathBuf {
     {
         return path;
     }
-    if let Ok(raw) = std::env::var("BAKU_CONFIG")
-        && !raw.trim().is_empty()
-    {
-        return PathBuf::from(raw);
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("baku").join("config.json");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("baku")
-        .join("config.json")
+    BaConfig::config_path()
 }
 
 /// Where the effective config came from.
@@ -433,7 +423,7 @@ pub fn persist_keys_to(
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .owner_only()
         .open(sibling(path, "lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
@@ -474,8 +464,10 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        #[cfg(unix)]
         let created = !parent.exists();
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         if created {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
@@ -508,17 +500,20 @@ fn write_atomic(path: &Path, text: &str) -> Result<u64, String> {
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
+            .owner_only()
             .open(&tmp)
             .map_err(|e| e.to_string())?;
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
     }
-    fs::rename(&tmp, path).map_err(|e| {
+    replace_file(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
     })?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
     Ok(text.len() as u64)
 }
 
@@ -587,11 +582,26 @@ type Stamp = Option<(std::time::SystemTime, u64, u64)>;
 
 fn stamp(path: &Path) -> Stamp {
     let meta = fs::metadata(path).ok()?;
-    Some((
-        meta.modified().ok()?,
-        meta.len(),
-        std::os::unix::fs::MetadataExt::ino(&meta),
-    ))
+    Some((meta.modified().ok()?, meta.len(), file_id(&meta)))
+}
+
+/// What tells a file apart from another with the same size and time: its inode (Unix), its file
+/// index (Windows, where a replaced file is a new one).
+#[cfg(unix)]
+fn file_id(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(meta)
+}
+
+/// What tells a file apart from another with the same size and time: its creation time (Windows,
+/// where a replaced file is a new one, as the temporary file was created later).
+#[cfg(windows)]
+fn file_id(meta: &fs::Metadata) -> u64 {
+    std::os::windows::fs::MetadataExt::creation_time(meta)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_meta: &fs::Metadata) -> u64 {
+    0
 }
 
 /// A daemon's live config: the file (and environment) as of its last change, under the keys
@@ -883,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_and_load_roundtrip_with_0600() {
+    fn persist_and_load_roundtrip() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("config.json");
 
@@ -895,8 +905,12 @@ mod tests {
 
         let bytes = persist_config_to(&path, &cfg).unwrap();
         assert!(bytes > 10);
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "config file must not be group/world readable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config file must not be group/world readable");
+        }
 
         let (loaded, status) = load_config_from(path.clone());
         assert!(status.exists);
@@ -926,8 +940,12 @@ mod tests {
             on_disk,
             json!({"gpu_min_free_mib": 4000, "future_key": [1], "gpu_slots": 2})
         );
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let writers: Vec<_> = ["idle_shutdown_secs", "gpu_slots", "log_level"]
             .into_iter()
@@ -1121,7 +1139,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ba-cfg-edge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = dir.join("config.json");
 
         // Removing keys from a non-existent file does not create a file.
@@ -1138,11 +1160,15 @@ mod tests {
             ..BaConfig::default()
         };
         persist_keys_to(&path, &cfg, &["gpu_slots"], &[]).unwrap();
-        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o755,
-            "existing parent dir permissions must not be narrowed"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o755,
+                "existing parent dir permissions must not be narrowed"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

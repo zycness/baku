@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const PREFIX: &str = "teartest-idle-shutdown";
 /// Short enough for a fast test, long enough that a slow host cannot mistake a
 /// started daemon for an idle one.
@@ -23,12 +25,7 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = std::path::Path::new("/tmp")
-            .join(format!("ba-idle-shutdown-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::root(&format!("idle-shutdown-{tag}")))
     }
 }
 
@@ -190,7 +187,7 @@ fn an_open_connection_does_not_hold_an_idle_session() {
     call(&client, "session.info", json!({}));
     // A connection of its own, open and silent for longer than the idle limit, as a
     // long-lived client (the MCP server) holds one between calls.
-    let held = std::os::unix::net::UnixStream::connect(&record.socket_path).expect("connect");
+    let held = ba_protocol::transport::connect(&record.socket_path).expect("connect");
     drop(client);
 
     assert!(

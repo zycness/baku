@@ -3,9 +3,9 @@
 //! names the offending path, never INTERNAL_ERROR) before the caller sees it; a broken connection
 //! is **M-ALL-1** (the daemon died or hung up).
 
+use ba_protocol::transport::{self, Stream};
 use ba_protocol::{ErrorBody, ErrorCode, Request, read_frame, write_frame};
 use serde_json::{Value, json};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 use tear_host::Failure;
@@ -14,7 +14,7 @@ use tear_host::Failure;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Client {
-    stream: UnixStream,
+    stream: Stream,
     token: Option<String>,
     next_id: u64,
     /// ProgressEvent frames seen before replies (job.wait with stream_progress), in order.
@@ -96,7 +96,7 @@ impl Reply {
 impl Client {
     /// Connects to a daemon socket; `token` is sent with every request when set.
     pub fn connect(socket: &Path, token: Option<String>) -> Result<Self, Failure> {
-        let stream = UnixStream::connect(socket).map_err(|e| {
+        let stream = transport::connect(socket).map_err(|e| {
             Failure::assert(
                 "M-ALL-1@connect",
                 format!("connect {}: {e}", socket.display()),

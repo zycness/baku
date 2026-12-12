@@ -64,6 +64,33 @@ fn leftovers(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Links out of the root: a directory link and a file link. Windows needs Developer Mode or an
+/// administrator for a symlink, so it reports whether it could make them (and removes a partial
+/// pair) instead of failing the test.
+fn make_links(outside: &Path, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("secret-link.txt"))
+            .unwrap();
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let dir_link = std::os::windows::fs::symlink_dir(outside, root.join("link")).is_ok();
+        let file_link = std::os::windows::fs::symlink_file(
+            outside.join("secret.txt"),
+            root.join("secret-link.txt"),
+        )
+        .is_ok();
+        if !(dir_link && file_link) {
+            let _ = std::fs::remove_dir(root.join("link"));
+            let _ = std::fs::remove_file(root.join("secret-link.txt"));
+        }
+        dir_link && file_link
+    }
+}
+
 #[test]
 fn fs_reads_writes_and_lists_text_inside_the_roots_only() {
     shared_engine(|eng| {
@@ -77,9 +104,7 @@ fn fs_reads_writes_and_lists_text_inside_the_roots_only() {
         fs::write(kit.join("lib/card.md"), "# card\n").unwrap();
         fs::write(outside.join("secret.txt"), "no").unwrap();
         fs::write(root.join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("secret-link.txt"))
-            .unwrap();
+        let links = make_links(&outside, &root);
         let run = |s: &mut Session<'_>, code: &str| {
             s.call(
                 "script.run",
@@ -103,11 +128,12 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
             json!({"shots": 3, "ok": true}),
             "{out}"
         );
-        assert_eq!(
-            out["result"]["list"],
-            json!(["blob.bin", "link/", "out/", "secret-link.txt", "spec.json"]),
-            "{out}"
-        );
+        let mut listed = vec!["blob.bin", "out/", "spec.json"];
+        if links {
+            listed.extend(["link/", "secret-link.txt"]);
+        }
+        listed.sort();
+        assert_eq!(out["result"]["list"], json!(listed), "{out}");
         assert_eq!(out["result"]["out"], json!(["report.json"]), "{out}");
         assert_eq!(out["result"]["card"], json!("# card\n"), "{out}");
         assert_eq!(out["result"]["has"], json!([true, false, true]), "{out}");
@@ -141,13 +167,13 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
         let out = run(
             &mut s,
             &format!(
-                "return {{read: fs.read('{}'), card: fs.read('{}'), has: fs.exists('{}'),
-  list: fs.list('{}'), wrote: fs.write('{}', 'absolute')}};",
-                root.join("spec.json").display(),
-                kit.join("lib/card.md").display(),
-                root.join("spec.json").display(),
-                root.join("out").display(),
-                root.join("out/abs.json").display(),
+                "return {{read: fs.read({:?}), card: fs.read({:?}), has: fs.exists({:?}),
+  list: fs.list({:?}), wrote: fs.write({:?}, 'absolute')}};",
+                root.join("spec.json"),
+                kit.join("lib/card.md"),
+                root.join("spec.json"),
+                root.join("out"),
+                root.join("out/abs.json"),
             ),
         )
         .unwrap();
@@ -169,8 +195,8 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
         let refused = run(
             &mut s,
             &format!(
-                "try {{ fs.write('{}', 'x') }} catch (e) {{ return e.message }}",
-                kit.join("lib/card.md").display()
+                "try {{ fs.write({:?}, 'x') }} catch (e) {{ return e.message }}",
+                kit.join("lib/card.md")
             ),
         )
         .unwrap();
@@ -189,21 +215,53 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
         // Refused: a path outside the bases (the refusal names the root), '..' above the root,
         // symlinks leading out, non-text.
         let root_text = root.to_string_lossy().into_owned();
-        for (code, needle) in [
-            ("fs.read('/etc/hostname')", &*root_text),
+        let mut refused_cases: Vec<(String, String)> = vec![
+            ("fs.read('/etc/hostname')".into(), root_text.clone()),
             (
-                &*format!("fs.read('{}')", outside.join("secret.txt").display()),
-                &*root_text,
+                format!("fs.read({:?})", outside.join("secret.txt")),
+                root_text.clone(),
             ),
-            ("fs.read('../outside/secret.txt')", "leaves the root"),
-            ("fs.write('a/../../outside/x.txt', 'x')", "leaves the root"),
-            ("fs.read('link/secret.txt')", "outside the root"),
-            ("fs.write('link/new.txt', 'x')", "outside the root"),
-            ("fs.read('secret-link.txt')", "outside the root"),
-            ("fs.list('link')", "outside the root"),
-            ("fs.read('blob.bin')", "not UTF-8"),
-            ("fs.write('x.txt', 42)", "text is a string"),
-        ] {
+            (
+                "fs.read('../outside/secret.txt')".into(),
+                "leaves the root".into(),
+            ),
+            (
+                "fs.write('a/../../outside/x.txt', 'x')".into(),
+                "leaves the root".into(),
+            ),
+            ("fs.read('blob.bin')".into(), "not UTF-8".into()),
+            ("fs.write('x.txt', 42)".into(), "text is a string".into()),
+        ];
+        if links {
+            refused_cases.extend([
+                (
+                    "fs.read('link/secret.txt')".into(),
+                    "outside the root".into(),
+                ),
+                (
+                    "fs.write('link/new.txt', 'x')".into(),
+                    "outside the root".into(),
+                ),
+                (
+                    "fs.read('secret-link.txt')".into(),
+                    "outside the root".into(),
+                ),
+                ("fs.list('link')".into(), "outside the root".into()),
+            ]);
+        }
+        #[cfg(windows)]
+        refused_cases.extend([
+            ("fs.write('NUL', 'x')".into(), "device".into()),
+            (
+                "fs.write('notes.txt:stream', 'x')".into(),
+                "alternate data stream".into(),
+            ),
+            (
+                "fs.write('C:outside.txt', 'x')".into(),
+                "leaves the root".into(),
+            ),
+        ]);
+        for (code, needle) in &refused_cases {
             let err = run(
                 &mut s,
                 &format!(

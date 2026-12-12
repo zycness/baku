@@ -1,7 +1,7 @@
 //! In-process Rust Blender daemon (RS-15).
 //!
 //! One `ba-daemon` process owns one in-process Blender 5.3 context (initialised on
-//! the main thread), serves many Unix-socket clients, and executes commands through
+//! the main thread), serves many local-socket clients, and executes commands through
 //! a single main-thread actor. Long work runs as background jobs in a FIFO
 //! queue with live per-frame progress and cancellation.
 //!
@@ -13,10 +13,12 @@
 //!             [--config PATH] [--max-jobs N]
 //!   ```
 //!   Prints `READY <socket>` once Blender is initialised, Cycles' compute device is resolved
-//!   and the socket is bound (before serving). The socket
-//!   directory is created 0700 and the socket is 0600.
+//!   and the socket is bound (before serving). On Unix the socket directory is created 0700 and
+//!   the socket is 0600; on Windows the socket inherits the per-user runtime folder's ACL and the
+//!   session token is the authorization check.
 //! * **Wire format** (ba-protocol): 4-byte big-endian length + JSON `Request` /
-//!   `Response` / `ProgressEvent` frames over one Unix stream connection.
+//!   `Response` / `ProgressEvent` frames over one local stream connection
+//!   (`ba_protocol::transport`: AF_UNIX on Unix and Windows).
 //! * **Auth**: when `--token` (or `BAKU_TOKEN`) is set, every request must carry
 //!   the same `token`; otherwise it gets `AUTH_ERROR`.
 //! * **Background jobs**: any command's params may add
@@ -55,7 +57,6 @@ use ba_protocol::transport;
 use ba_supervisor::boot::{self, Stage};
 use blender_sys::BlenderEngine;
 use server::{ActorMsg, Shared};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -107,14 +108,20 @@ impl Default for ServerOptions {
 }
 
 /// Bind the session's socket. The caller holds the session's life lock, which makes it the owner
-/// of the path: whatever a gone daemon left there is removed.
+/// of the path: whatever a gone daemon left there is removed. On Unix the socket and its folder
+/// are made owner-only (0700 / 0600); on Windows the per-user runtime folder's ACL is the outer
+/// layer and the session token is the authorization check.
 fn bind_socket(path: &Path) -> Result<(transport::Listener, (u64, u64)), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -124,16 +131,31 @@ fn bind_socket(path: &Path) -> Result<(transport::Listener, (u64, u64)), String>
     }
     let listener =
         transport::bind(path).map_err(|e| format!("cannot bind {}: {}", path.display(), e))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("cannot chmod {}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot chmod {}: {}", path.display(), e))?;
+    }
     let identity = file_identity(path).ok_or_else(|| format!("{} vanished", path.display()))?;
     Ok((listener, identity))
 }
 
-/// Device and inode of the file at `path`.
+/// Identity of the file at `path`: Unix device and inode, Windows socket creation
+/// and write times (AF_UNIX endpoints cannot be opened as regular files). The daemon
+/// re-binds its socket when the identity changes, which tells it the file it bound was removed or
+/// replaced.
+#[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.creation_time(), metadata.last_write_time()))
 }
 
 /// How often the daemon checks that its socket and life lock files are still its own.
@@ -158,8 +180,9 @@ fn watch_session_files(
                 "ba-daemon: the session lock file {} was removed or replaced; exiting without touching the session's files",
                 life.path().display()
             );
-            // SAFETY: _exit(2) ends the process without running destructors or atexit handlers,
-            // which would remove files that may now belong to a successor.
+            // SAFETY: _exit ends the process without running destructors or atexit handlers,
+            // which would remove files that may now belong to a successor. The C runtime's
+            // _exit has the same meaning on Windows (ExitProcess, no atexit).
             unsafe { libc::_exit(3) };
         }
         if file_identity(&socket_path) == Some(identity) {

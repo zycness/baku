@@ -12,7 +12,6 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::json;
-use std::path::PathBuf;
 
 /// Two flat-coloured planes far apart, one camera above each, and markers that switch
 /// scene.camera per frame: 1 = red, 2 = blue, 3 = red again.
@@ -54,7 +53,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     eng.file_reset(320, 180, 1, 24).expect("file_reset");
 
-    let out_dir = PathBuf::from("/tmp/opencode/contact-sheet-markers");
+    let out_dir = std::env::temp_dir().join("opencode/contact-sheet-markers");
     std::fs::create_dir_all(&out_dir).unwrap();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("contact-sheet-markers");

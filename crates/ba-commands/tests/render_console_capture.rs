@@ -9,6 +9,54 @@
 use ba_commands::handlers::render_console::run_captured;
 use serde_json::json;
 
+/// Whether fd 1 is on the file the `before` duplicate refers to; `before` is closed here.
+#[cfg(unix)]
+fn same_file(before: libc::c_int) -> bool {
+    // SAFETY: fstat on this process's own descriptors, and the duplicate is closed after.
+    unsafe {
+        let mut now: libc::stat = std::mem::zeroed();
+        let mut then: libc::stat = std::mem::zeroed();
+        libc::fstat(1, &mut now);
+        libc::fstat(before, &mut then);
+        libc::close(before);
+        now.st_dev == then.st_dev && now.st_ino == then.st_ino
+    }
+}
+
+/// Whether fd 1 is on the file the `before` duplicate refers to; `before` is closed here.
+#[cfg(windows)]
+fn same_file(before: libc::c_int) -> bool {
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+    // A CRT duplicate names the same Windows kernel object, including for pipes.
+    let restored = unsafe {
+        CompareObjectHandles(
+            libc::get_osfhandle(1) as _,
+            libc::get_osfhandle(before) as _,
+        ) != 0
+    };
+    // SAFETY: the duplicate is this process's own descriptor.
+    unsafe { libc::close(before) };
+    restored
+}
+
+/// Write `line` to fd 2 as CLOG does: a raw CRT write, unbuffered.
+#[cfg(unix)]
+fn clog_stderr(line: &[u8]) {
+    // SAFETY: a live slice's pointer and length to this process's own descriptor.
+    unsafe {
+        libc::write(2, line.as_ptr().cast(), line.len());
+    }
+}
+
+/// Write `line` to fd 2 as CLOG does: a raw CRT write, unbuffered.
+#[cfg(windows)]
+fn clog_stderr(line: &[u8]) {
+    // SAFETY: as on Unix; the CRT's `_write` takes a 32-bit count.
+    unsafe {
+        libc::write(2, line.as_ptr().cast(), line.len() as libc::c_uint);
+    }
+}
+
 #[test]
 fn capture_reads_c_stdio_and_restores_the_console() {
     // Inject the failure the way EEVEE does (buffered C printf) plus a CLOG-style
@@ -23,9 +71,7 @@ fn capture_reads_c_stdio_and_restores_the_console() {
             );
         }
         let line = b"Error: Shadow buffer full, may result in missing shadows\n";
-        unsafe {
-            libc::write(2, line.as_ptr().cast(), line.len());
-        }
+        clog_stderr(line);
         Ok(json!({"path": "/tmp/x.png", "warnings": []}))
     });
     let err = result.unwrap_err();
@@ -33,15 +79,7 @@ fn capture_reads_c_stdio_and_restores_the_console() {
     assert_eq!(details["gpu_messages"].as_array().unwrap().len(), 1);
     assert_eq!(details["degraded_messages"].as_array().unwrap().len(), 1);
     // fd 1 points at the original target again.
-    let same = unsafe {
-        let mut a: libc::stat = std::mem::zeroed();
-        let mut b: libc::stat = std::mem::zeroed();
-        libc::fstat(1, &mut a);
-        libc::fstat(before, &mut b);
-        libc::close(before);
-        a.st_dev == b.st_dev && a.st_ino == b.st_ino
-    };
-    assert!(same);
+    assert!(same_file(before));
     // The capture file is gone from the scratch dir.
     let prefix = format!("render-console-{}-", std::process::id());
     let left: Vec<_> = std::fs::read_dir(ba_protocol::scratch_dir())

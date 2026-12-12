@@ -13,18 +13,15 @@ use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+mod common;
+
 const PREFIX: &str = "teartest-warm-cold-render";
 
 struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir =
-            std::path::Path::new("/tmp").join(format!("ba-warm-cold-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::root(&format!("warm-cold-{tag}")))
     }
 }
 

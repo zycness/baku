@@ -1,4 +1,4 @@
-//! Thin blocking Unix-socket client over the length-prefixed JSON framing.
+//! Thin blocking local-socket client over the length-prefixed JSON framing.
 
 use crate::error::CliError;
 use ba_protocol::transport::{self, Stream};

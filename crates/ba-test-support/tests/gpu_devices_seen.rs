@@ -4,6 +4,8 @@
 //!
 //! Run with: cargo test -p ba-test-support --test gpu_devices_seen -- --ignored
 
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 #[cfg(target_os = "macos")]
 fn open_the_gpu() -> Box<dyn std::any::Any> {
     #[link(name = "Metal", kind = "framework")]

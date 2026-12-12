@@ -28,3 +28,6 @@ ba-test-support = { path = "../ba-test-support" }
 ba-mcp = { path = "../ba-mcp" }
 ba-imaging = { path = "../ba-imaging" }
 image = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_Threading"] }

@@ -7,30 +7,20 @@ use ba_daemon::ServerOptions;
 use ba_protocol::{ErrorCode, Request, Response, write_frame};
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 fn temp_root() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let dir = std::path::Path::new("/tmp").join(format!(
-        "ba-gpu-free-render-{}-{}",
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&dir).expect("create temp root");
-    dir
+    common::root("gpu-free-render")
 }
 
-fn connect(socket: &Path) -> UnixStream {
+fn connect(socket: &Path) -> ba_protocol::transport::Stream {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        match UnixStream::connect(socket) {
+        match ba_protocol::transport::connect(socket) {
             Ok(stream) => {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(20)))
@@ -45,7 +35,7 @@ fn connect(socket: &Path) -> UnixStream {
     }
 }
 
-fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Response {
+fn call(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Response {
     let request = Request {
         id: Some(cmd.to_string()),
         cmd: cmd.to_string(),
@@ -59,7 +49,11 @@ fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Response {
         .expect("daemon closed the connection")
 }
 
-fn expect_gpu_free_error(stream: &mut UnixStream, cmd: &str, params: Value) -> String {
+fn expect_gpu_free_error(
+    stream: &mut ba_protocol::transport::Stream,
+    cmd: &str,
+    params: Value,
+) -> String {
     let response = call(stream, cmd, params.clone());
     assert!(
         !response.ok,
@@ -86,13 +80,13 @@ fn expect_gpu_free_error(stream: &mut UnixStream, cmd: &str, params: Value) -> S
     hint
 }
 
-fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
+fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Value {
     let response = call(stream, cmd, params.clone());
     assert!(response.ok, "{cmd} {params}: {:?}", response.error);
     response.result.unwrap_or(Value::Null)
 }
 
-fn cycles_device(stream: &mut UnixStream) -> String {
+fn cycles_device(stream: &mut ba_protocol::transport::Stream) -> String {
     let value = ok(
         stream,
         "script.run",
@@ -252,12 +246,16 @@ fn client_scenario(socket: &Path, root: &Path) {
         json!({"path": out, "width": 32, "height": 18, "samples": 1, "device": "CPU"}),
     );
 
-    let devices = ba_test_support::gpu_devices_open(std::process::id())
-        .expect("observe this process's GPU devices");
-    assert!(
-        devices.is_empty(),
-        "GPU-free daemon opened GPU devices: {devices:?}"
-    );
+    // Process GPU device observation exists only on Linux and macOS.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let devices = ba_test_support::gpu_devices_open(std::process::id())
+            .expect("observe this process's GPU devices");
+        assert!(
+            devices.is_empty(),
+            "GPU-free daemon opened GPU devices: {devices:?}"
+        );
+    }
 }
 
 #[test]

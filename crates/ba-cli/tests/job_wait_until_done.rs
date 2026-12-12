@@ -9,7 +9,7 @@
 use ba_protocol::KEEPALIVE_INTERVAL;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 
 /// A runtime dir of its own; Drop stops every daemon in it and removes it.
@@ -17,8 +17,8 @@ struct Runtime(PathBuf);
 
 impl Runtime {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("ba-jobwait-{tag}-{}", std::process::id()));
+        let dir = ba_protocol::transport::test_root()
+            .join(format!("ba-jobwait-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)

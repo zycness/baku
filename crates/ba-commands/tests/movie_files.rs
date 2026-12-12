@@ -7,6 +7,8 @@
 
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -91,12 +93,7 @@ return true;
 "#;
 
 fn stock_blender() -> Option<PathBuf> {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    stock.is_file().then_some(stock)
+    support::stock_blender()
 }
 
 fn read_rgba(path: &Path) -> Vec<u8> {

@@ -8,6 +8,8 @@
 
 #![cfg(feature = "script")]
 
+mod support;
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_imaging::{PixelTolerance, diff_rgba8};
 use ba_protocol::BaConfig;
@@ -64,16 +66,11 @@ fn read_rgba(path: &Path) -> (u32, Vec<u8>) {
 #[test]
 #[ignore = "needs GPU and stock Blender"]
 fn gpu_renders_match_stock_blender() {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {}",
-        stock.display()
-    );
+    let stock = support::stock_blender().unwrap_or_else(|| {
+        panic!(
+            "stock Blender not found (set BA_STOCK_BLENDER or install it at ~/opt/blender/blender)"
+        )
+    });
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

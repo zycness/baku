@@ -728,7 +728,7 @@ impl Store {
             Ok(What::Put {
                 version: state.latest(&name).map_or(1, |a| a.version + 1),
                 name: name.clone(),
-                path: path.display().to_string(),
+                path: crate::paths::display_path(&path),
                 inputs,
                 task,
             })

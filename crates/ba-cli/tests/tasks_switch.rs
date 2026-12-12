@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 
 /// A runtime dir and config of its own; Drop stops every daemon in it and removes it.
@@ -17,8 +17,8 @@ struct Runtime {
 impl Runtime {
     /// `tasks`: the config file's `tasks`, or no key (the default).
     fn new(tag: &str, tasks: Option<bool>) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("baku-tasks-{tag}-{}", std::process::id()));
+        let dir = ba_protocol::transport::test_root()
+            .join(format!("baku-tasks-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let config = match tasks {
@@ -163,7 +163,7 @@ fn switched_off_nothing_exists_and_nothing_is_written() {
         };
         for args in [
             &["task", "add", "x", "--as", "director"][..],
-            &["put", "x", "/tmp", "--as", "a"],
+            &["put", "x", ".", "--as", "a"],
             &["wait", "--as", "a", "--timeout_ms", "0"],
             &["status"],
         ] {

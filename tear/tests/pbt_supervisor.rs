@@ -15,7 +15,6 @@ use ba_protocol::BaConfig;
 use ba_supervisor::{
     MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, SessionManager, socket_path_for, validate_session_id,
 };
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tear_pbt::prelude::*;
@@ -27,12 +26,10 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        // /tmp, not $TMPDIR (macOS's is over 50 bytes): a session's socket,
+        // /tmp on Unix, not $TMPDIR (macOS's is over 50 bytes): a session's socket,
         // <root>/s/<16 hex>.sock, must fit MAX_SOCKET_PATH_BYTES, as the harness's trials do.
-        let dir = PathBuf::from(format!(
-            "/tmp/ba-tear-pbt-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir = ba_protocol::transport::test_root()
+            .join(format!("ba-tear-pbt-{tag}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create per-case temp dir");
         Self(dir)
@@ -50,7 +47,7 @@ impl Drop for TempDir {
 }
 
 fn path_bytes(path: &Path) -> usize {
-    path.as_os_str().as_bytes().len()
+    path.as_os_str().as_encoded_bytes().len()
 }
 
 /// The reference grammar from the validator's contract: 1..=64 bytes, an ASCII alphanumeric

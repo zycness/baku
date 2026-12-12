@@ -6,17 +6,21 @@
 //! buffer full ...") with printf on stdout, keeping only a generic message in the render result
 //! that the shim never reads. Such a render still returns success with a wrong image (missing
 //! lights, shadows or geometry). Render handlers therefore run with fds 1 and 2 redirected to an
-//! unlinked scratch file; afterwards the text is copied to the daemon log unchanged and the known
+//! unlinked scratch file (Unix and Windows: Blender writes through the C runtime on both);
+//! afterwards the text is copied to the daemon log unchanged and the known
 //! lines become result warnings, or a BLENDER_ERROR when GPU memory ran out. A render that failed
 //! because the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the
 //! same out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
 
+use ba_protocol::platform::OwnerOnly;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Lines that mean an allocation failed, so the frame is certainly incomplete.
@@ -171,8 +175,19 @@ pub fn run_captured(
 }
 
 /// fds 1 and 2 pointed at a scratch file; restored on finish or drop.
+///
+/// Blender writes its console text through the C runtime, so the capture is at the CRT's fds 1
+/// and 2: `dup`/`dup2` on Unix, `_dup`/`_dup2` on Windows (both reached through libc).
+#[cfg(unix)]
 struct Capture {
     file: File,
+    saved: [libc::c_int; 2],
+}
+
+#[cfg(windows)]
+struct Capture {
+    /// The scratch file as a CRT descriptor, kept for reading the text back.
+    fd: libc::c_int,
     saved: [libc::c_int; 2],
 }
 
@@ -188,12 +203,13 @@ fn scratch_file() -> std::io::Result<File> {
         .read(true)
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .owner_only()
         .open(&path)?;
     std::fs::remove_file(&path)?;
     Ok(file)
 }
 
+#[cfg(unix)]
 impl Capture {
     fn start() -> Option<Self> {
         flush_all();
@@ -216,34 +232,108 @@ impl Capture {
 
     /// Restore the console, copy the captured text to it (the daemon log) and return it.
     fn finish(mut self) -> String {
-        self.restore();
+        restore(&mut self.saved);
         let mut bytes = Vec::new();
         if self.file.seek(SeekFrom::Start(0)).is_ok() {
             let _ = self.file.read_to_end(&mut bytes);
         }
-        let mut stderr = std::io::stderr();
-        let _ = stderr.write_all(&bytes);
-        let _ = stderr.flush();
+        copy_to_console(&bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
 
-    fn restore(&mut self) {
+#[cfg(windows)]
+impl Capture {
+    fn start() -> Option<Self> {
+        use std::os::windows::io::{FromRawHandle, IntoRawHandle};
         flush_all();
+        let raw = scratch_file().ok()?.into_raw_handle();
+        // The CRT owns the handle from here; it closes it with the descriptor.
+        let fd =
+            unsafe { libc::open_osfhandle(raw as libc::intptr_t, libc::O_RDWR | libc::O_BINARY) };
+        if fd < 0 {
+            // The CRT did not take it: closing the raw handle is still ours.
+            unsafe { drop(std::os::windows::io::OwnedHandle::from_raw_handle(raw)) };
+            return None;
+        }
+        let mut capture = Self {
+            fd,
+            saved: [-1, -1],
+        };
         for (slot, target) in [1, 2].into_iter().enumerate() {
-            let saved = std::mem::replace(&mut self.saved[slot], -1);
-            if saved >= 0 {
-                unsafe {
-                    libc::dup2(saved, target);
-                    libc::close(saved);
+            let saved = unsafe { libc::dup(target) };
+            if saved < 0 {
+                return None;
+            }
+            capture.saved[slot] = saved;
+            if unsafe { libc::dup2(capture.fd, target) } < 0 {
+                return None;
+            }
+        }
+        Some(capture)
+    }
+
+    /// Restore the console, copy the captured text to it (the daemon log) and return it.
+    fn finish(mut self) -> String {
+        restore(&mut self.saved);
+        let mut bytes = Vec::new();
+        if unsafe { libc::lseek64(self.fd, 0, libc::SEEK_SET) } >= 0 {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let read = unsafe {
+                    libc::read(
+                        self.fd,
+                        chunk.as_mut_ptr().cast(),
+                        chunk.len() as libc::c_uint,
+                    )
+                };
+                if read <= 0 {
+                    break;
                 }
+                bytes.extend_from_slice(&chunk[..read as usize]);
+            }
+        }
+        copy_to_console(&bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Put fds 1 and 2 back and close the descriptors saved for them.
+fn restore(saved: &mut [libc::c_int; 2]) {
+    flush_all();
+    for (slot, target) in [1, 2].into_iter().enumerate() {
+        let saved = std::mem::replace(&mut saved[slot], -1);
+        if saved >= 0 {
+            unsafe {
+                libc::dup2(saved, target);
+                libc::close(saved);
             }
         }
     }
 }
 
+/// The captured text goes to the console (the daemon's stderr) unchanged, as Blender wrote it.
+fn copy_to_console(bytes: &[u8]) {
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(bytes);
+    let _ = stderr.flush();
+}
+
+#[cfg(unix)]
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.restore();
+        restore(&mut self.saved);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Capture {
+    fn drop(&mut self) {
+        restore(&mut self.saved);
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+            self.fd = -1;
+        }
     }
 }
 

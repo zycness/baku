@@ -10,10 +10,17 @@
 //! daemon left it (a Workbench-only set is a fraction of EEVEE's).
 //!
 //!   cargo test -p ba-daemon --test gpu_pipeline_cache -- --ignored
+//!
+//! Unix only: the file is asserted under `config.cache_dir`, which Blender reads as
+//! XDG_CACHE_HOME on Unix; on Windows its cache folder comes from %LOCALAPPDATA% instead.
+
+#![cfg(unix)]
 
 use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+mod common;
 
 const PREFIX: &str = "teartest-pipeline-cache";
 
@@ -21,11 +28,7 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("ba-pipecache-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::root(&format!("pipecache-{tag}")))
     }
 }
 

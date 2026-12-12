@@ -1,10 +1,10 @@
 //! RS-01 acceptance tests: framing, config, mesh buffer codec and envelopes.
 
+use ba_protocol::transport;
 use ba_protocol::*;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +22,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn framing_roundtrip_eof_and_limits() {
-    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = transport::pair().unwrap();
     let req = Request::new("script.run", json!({"code": "return 1"}))
         .with_id("req-1")
         .with_token("secret");
@@ -45,7 +45,7 @@ fn framing_roundtrip_eof_and_limits() {
     assert!(read_frame::<_, Request>(&mut b).unwrap().is_none());
 
     // A partial length prefix is truncation, not EOF.
-    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = transport::pair().unwrap();
     a.write_all(&[0, 0]).unwrap();
     a.shutdown(std::net::Shutdown::Write).unwrap();
     let err = read_frame::<_, Request>(&mut b).unwrap_err();
@@ -53,14 +53,14 @@ fn framing_roundtrip_eof_and_limits() {
     assert!(err.to_string().contains("length prefix"));
 
     // Zero length is rejected.
-    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = transport::pair().unwrap();
     a.write_all(&0u32.to_be_bytes()).unwrap();
     let err = read_frame::<_, Request>(&mut b).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("length 0"));
 
     // Declared size above the 32 MiB cap is rejected before allocating.
-    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = transport::pair().unwrap();
     a.write_all(&((MAX_FRAME_BYTES + 1) as u32).to_be_bytes())
         .unwrap();
     let err = read_frame::<_, Request>(&mut b).unwrap_err();
@@ -68,7 +68,7 @@ fn framing_roundtrip_eof_and_limits() {
     assert!(err.to_string().contains("exceeds"));
 
     // A short payload is truncation.
-    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = transport::pair().unwrap();
     a.write_all(&10u32.to_be_bytes()).unwrap();
     a.write_all(b"abc").unwrap();
     a.shutdown(std::net::Shutdown::Write).unwrap();
@@ -92,7 +92,7 @@ fn framing_roundtrip_eof_and_limits() {
     assert_eq!(decoded.cmd, "session.ping");
 
     // Invalid JSON with a valid prefix is a parse error.
-    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = transport::pair().unwrap();
     a.write_all(&3u32.to_be_bytes()).unwrap();
     a.write_all(b"{x}").unwrap();
     let err = read_frame::<_, Request>(&mut b).unwrap_err();

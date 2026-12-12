@@ -1,11 +1,15 @@
 //! The supervisors' per-session serialization lock.
 
+use ba_protocol::platform::OwnerOnly;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// An exclusive, advisory flock on a lock file. Dropping releases the lock.
+/// An exclusive, advisory lock on a lock file. Dropping releases the lock.
+///
+/// The lock is the standard library's, which is `flock(2)` (LOCK_EX) on Unix and `LockFileEx` on
+/// Windows, released by the system when the process exits however it exits. It is held for the
+/// duration of one start/stop/call setup, so a second supervisor of the same session waits instead
+/// of racing it.
 #[derive(Debug)]
 pub struct FileLock {
     file: std::fs::File,
@@ -18,24 +22,20 @@ impl FileLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
+        let mut options = std::fs::OpenOptions::new();
+        options
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        let fd = file.as_raw_fd();
+            .owner_only();
+        let file = options.open(path)?;
         loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if rc == 0 {
-                break;
+            match file.lock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
         }
         Ok(Self { file })
     }
@@ -43,9 +43,6 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let fd = self.file.as_raw_fd();
-        unsafe {
-            libc::flock(fd, libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
 }

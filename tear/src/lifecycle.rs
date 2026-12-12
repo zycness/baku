@@ -47,7 +47,7 @@
 //! check ("not gone before N seconds of quiet") only judges when the host measured less than N
 //! seconds since the last request, so a stalled host can't fail it.
 
-use crate::harness::daemon::bin_dir;
+use crate::harness::daemon::{SIGKILL, bin_tool, endpoint_present, process_alive};
 use crate::harness::probe::probe;
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, test};
 use crate::model::{self, MeshCounts, Obj, Scene, Source};
@@ -163,13 +163,22 @@ pub enum Op {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum Removed {
-    /// The session's socket file.
+    /// The session's socket file. Unix only: a Windows AF_UNIX socket file is held open by the
+    /// system while bound, so it cannot be removed from under the daemon (M-LIFE-7 is a Unix
+    /// property).
     Socket,
     /// The session's life lock file.
     Lock,
     /// The whole runtime folder, its scratch folder (snapshots) included.
     Root,
 }
+
+#[cfg(unix)]
+const REMOVABLE: [&str; 3] = ["Socket", "Lock", "Root"];
+/// Windows cannot remove a bound AF_UNIX socket file and so cannot remove a runtime folder that
+/// contains one while its daemon runs; only the life lock file can be removed under it.
+#[cfg(not(unix))]
+const REMOVABLE: [&str; 1] = ["Lock"];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Snap {
@@ -253,11 +262,11 @@ fn ba_result(out: &std::process::Output) -> (i32, Value) {
 }
 
 fn ba_command(d: &Daemon, args: &[&str]) -> Result<Command, Failure> {
-    let bin = bin_dir()?;
+    let bin = bin_tool("ba")?;
     let dir = d.dir();
     let xdg = dir.join("xdg");
     let rt = dir.join("rt");
-    let mut cmd = Command::new(bin.join("ba"));
+    let mut cmd = Command::new(&bin);
     cmd.arg("--runtime-dir")
         .arg(&rt)
         .arg("--session")
@@ -265,7 +274,7 @@ fn ba_command(d: &Daemon, args: &[&str]) -> Result<Command, Failure> {
         .args(args)
         .env("BAKU_RUNTIME_DIR", &rt)
         .env("BAKU_CONFIG", dir.join("config.json"))
-        .env("BAKU_DAEMON_BIN", bin.join("ba-daemon"))
+        .env("BAKU_DAEMON_BIN", bin_tool("ba-daemon")?)
         .env("BAKU_GPU", "0")
         .env("BAKU_IDLE_SHUTDOWN_SECS", "0")
         .env("BAKU_CACHE_DIR", xdg.join("cache"))
@@ -276,6 +285,10 @@ fn ba_command(d: &Daemon, args: &[&str]) -> Result<Command, Failure> {
         .env("XDG_CACHE_HOME", xdg.join("cache"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("BAKU_STATE_DIR", xdg.join("state"))
+        .env("APPDATA", xdg.join("config"))
+        .env("LOCALAPPDATA", xdg.join("state"));
     Ok(cmd)
 }
 
@@ -522,7 +535,7 @@ impl App {
         let socket = m
             .socket_path(&session)
             .map_err(|e| harness_fail(e.to_string()))?;
-        if socket.exists() {
+        if endpoint_present(&socket) {
             return Err(Failure::assert(
                 "M-LIFE-3@socket",
                 format!("{} survives the stop", socket.display()),
@@ -656,7 +669,7 @@ impl Lifecycle {
     fn kill(&self, app: &mut App) -> Result<u32, Failure> {
         app.d.refresh();
         let old = app.d.pid();
-        if !app.d.signal(libc::SIGKILL) {
+        if !app.d.signal(SIGKILL) {
             return Err(harness_fail(format!("couldn't SIGKILL pid {old}")));
         }
         app.killed.push(old);
@@ -792,7 +805,7 @@ impl Lifecycle {
         let planted = ctx.bug("life3-kill-stop");
         let reply = if planted {
             // Planted: a "stop" that kills without cleaning anything.
-            app.d.signal(libc::SIGKILL);
+            app.d.signal(SIGKILL);
             json!("killed")
         } else {
             match how {
@@ -874,11 +887,21 @@ impl Lifecycle {
         app.d.refresh();
         let old = app.d.pid();
         let io = |e: std::io::Error| harness_fail(format!("remove: {e}"));
+        // Windows holds a bound AF_UNIX socket file open, so it cannot be removed from under the
+        // daemon: the generator never picks Socket there, and a replay that does cannot run the
+        // Unix property.
+        #[cfg(not(unix))]
+        if let Removed::Socket = what {
+            return Err(harness_fail(
+                "M-LIFE-7 removes the daemon's socket file; Windows keeps a bound AF_UNIX socket file open",
+            ));
+        }
+        #[cfg(unix)]
         if let Removed::Socket = what {
             let socket = app.d.socket().to_path_buf();
             std::fs::remove_file(&socket).map_err(io)?;
             let deadline = Instant::now() + EXIT_GRACE;
-            while !socket.exists() {
+            while !endpoint_present(&socket) {
                 if Instant::now() >= deadline {
                     return Err(Failure::assert(
                         "M-LIFE-7@socket",
@@ -901,13 +924,21 @@ impl Lifecycle {
             }
             return Ok(info);
         }
+        // A Windows runtime folder holds a bound AF_UNIX socket file, which cannot be removed
+        // while the daemon lives.
+        #[cfg(not(unix))]
+        if let Removed::Root = what {
+            return Err(harness_fail(
+                "M-LIFE-6 removes the runtime folder under a live daemon; Windows keeps its bound AF_UNIX socket file open",
+            ));
+        }
         match what {
             Removed::Lock => std::fs::remove_file(app.d.life_lock()).map_err(io)?,
             _ => std::fs::remove_dir_all(app.d.runtime_root()).map_err(io)?,
         }
         // The daemon exits on its own (it is this host's child: the supervisor reaps it).
         let deadline = Instant::now() + EXIT_GRACE;
-        while unsafe { libc::kill(old as libc::pid_t, 0) } == 0 {
+        while process_alive(old) {
             if Instant::now() >= deadline {
                 return Err(Failure::assert(
                     "M-LIFE-6@exit",
@@ -984,7 +1015,7 @@ impl Lifecycle {
         )?;
         let n = Duration::from_secs(IDLE_SECS);
         let pid = d.pid();
-        let up = |d: &Daemon| d.holder() == Some(pid) && d.socket().exists();
+        let up = |d: &Daemon| d.holder() == Some(pid) && endpoint_present(d.socket());
         let mut c = d.client()?;
         // A command, not a ping: the idle window restarts on work, so the lower-bound
         // checks below need a request that counts as one.
@@ -1124,7 +1155,7 @@ fn idle_shutdown_fired(d: &Daemon, pid: u32, note: &str, deadline: Instant) -> R
             format!("no idle shutdown {EXIT_GRACE:?}+ after the daemon went quiet ({note})"),
         ));
     }
-    if d.socket().exists() {
+    if endpoint_present(d.socket()) {
         return Err(Failure::assert(
             "M-LIFE-2@socket",
             format!("{} survives the idle shutdown", d.socket().display()),
@@ -1302,7 +1333,7 @@ impl AppTest for Lifecycle {
             "remove_file",
             g::object([(
                 "RemoveFile",
-                g::object([("what", g::element(["Socket", "Lock", "Root"]))]),
+                g::object([("what", g::element(REMOVABLE.to_vec()))]),
             )]),
         ));
         out.push(

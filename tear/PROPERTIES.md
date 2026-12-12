@@ -17,6 +17,15 @@ Two layers (tear's PRINCIPLES.md):
   reference model of what was done; Blender itself (through `script.run` reading `bpy.data`)
   is a second, independent oracle next to `scene.inspect` / `snapshot.diff`.
 
+## Platforms
+
+The suite runs on Linux, macOS and Windows. Windows uses native AF_UNIX sockets (the endpoint is a
+socket file there too) and `TerminateProcess` where Unix sends signals. What the platform cannot
+express is not run, never silently weakened: M-LIFE-7 (removing the socket file under a live
+daemon) and M-LIFE-6's whole-runtime-folder removal are Unix-only, because Windows keeps a bound
+AF_UNIX socket file open; the GPU-device observation (`ba-test-support::gpu_devices_open`) reports
+an error on Windows instead of an empty list, so GPU-leak properties run on Linux and macOS.
+
 ## P: native properties
 
 ### P-FR framing (`ba-protocol::framing`, messages)
